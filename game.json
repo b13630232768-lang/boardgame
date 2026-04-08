@@ -1,0 +1,14 @@
+{
+  "deviceOrientation": "portrait",
+  "showStatusBar": false,
+  "networkTimeout": {
+    "request": 10000,
+    "connectSocket": 10000
+  },
+  "lockStepOptions": {
+    "gameTick": 50,
+    "heartBeatTick": 2000,
+    "offlineTimeLength": 100000,
+    "UDPReliabilityStrategy": 3
+  }
+}
