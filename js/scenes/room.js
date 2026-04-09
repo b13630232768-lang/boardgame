@@ -6,6 +6,11 @@ var ui = require('../common/ui')
 var gameServer = require('../network/game-server')
 var roomRegistry = require('../network/room-registry')
 
+function getGameScene(gameType) {
+  if (gameType === 'brass') return require('./brass-game')
+  return require('./game')  // 默认截码战
+}
+
 var rpx = layout.rpx
 var screenWidth = layout.screenWidth
 var screenHeight = layout.screenHeight
@@ -47,17 +52,29 @@ function RoomScene(ctx, canvas, sceneManager, params) {
   this._SceneClass = RoomScene
 
   this.isHost = params.isHost !== undefined ? params.isHost : true
+  this.gameType = params.gameType || 'decrypto'
   this.roomId = ''
   this.accessInfo = ''
   this.isConnected = false
 
-  this.settings = {
-    privacy: { label: '隐私模式', value: '私密游戏', options: ['私密游戏', '公开游戏'] },
-    teamMode: { label: '组队模式', value: '固定组队', options: ['固定组队', '随机组队'] },
-    maxPlayers: { label: '最大人数', value: '4', options: ['4', '6', '8'] },
-    roundTime: { label: '回合时间', value: '180s', options: ['60s', '120s', '180s', '300s'] },
-    endRound: { label: '结束轮次', value: '8', options: ['4', '6', '8', '10'] }
+  // 根据游戏类型设置默认参数
+  if (this.gameType === 'brass') {
+    this.settings = {
+      privacy: { label: '隐私模式', value: '私密游戏', options: ['私密游戏', '公开游戏'] },
+      maxPlayers: { label: '玩家人数', value: '2', options: ['2', '3', '4'] }
+    }
+  } else {
+    this.settings = {
+      privacy: { label: '隐私模式', value: '私密游戏', options: ['私密游戏', '公开游戏'] },
+      teamMode: { label: '组队模式', value: '固定组队', options: ['固定组队', '随机组队'] },
+      maxPlayers: { label: '最大人数', value: '4', options: ['4', '6', '8'] },
+      roundTime: { label: '回合时间', value: '180s', options: ['60s', '120s', '180s', '300s'] },
+      endRound: { label: '结束轮次', value: '8', options: ['4', '6', '8', '10'] }
+    }
   }
+
+  // 从本地存储恢复设置
+  this._loadLocalSettings()
 
   // 房主默认占第一个座位；加入者先空着等同步
   if (this.isHost) {
@@ -97,6 +114,12 @@ function RoomScene(ctx, canvas, sceneManager, params) {
   this.toastTimer = null
   this.touchAreas = []
   this._playerAreaBottom = rpx(440)
+
+  // 自定义词库（截码战用，从本地存储恢复）
+  this.customPool = null
+  this.selectedCategories = null
+  this.showWordPoolEditor = false
+  this._wpScrollY = 0
 
   this._initNetwork(params)
   this._bindNetworkEvents()
@@ -185,10 +208,12 @@ RoomScene.prototype._startCloudSync = function () {
 
         var cloudPlayers = room.players || []
 
-        // 只在云端玩家比本地多时同步（说明有新人加入）
-        // 避免自己写入后又被旧数据覆盖
-        if (cloudPlayers.length > self.players.length) {
-          console.log('[房间] 云端同步：有新玩家加入', self.players.length, '->', cloudPlayers.length)
+        // 本地刚做了修改（添加AI等），跳过2秒内的云端覆盖
+        var localChangeCooldown = self._localChangeTs && (Date.now() - self._localChangeTs < 2000)
+
+        // 同步玩家列表（云端有变化时更新，但本地修改冷却期内不覆盖）
+        if (!localChangeCooldown && cloudPlayers.length !== self.players.length) {
+          console.log('[房间] 云端同步：玩家变化', self.players.length, '->', cloudPlayers.length)
           self.players = cloudPlayers
           self.render()
         }
@@ -212,7 +237,7 @@ RoomScene.prototype._startCloudSync = function () {
         if (room.gameStarted && room.gameParams && !self.isHost) {
           console.log('[房间] 检测到游戏已开始，准备跳转')
           clearInterval(self._cloudSyncTimer)
-          var GameScene = require('./game')
+          var GameScene = getGameScene(self.gameType)
           var myParams = {
             players: room.gameParams.players,
             settings: room.gameParams.settings,
@@ -224,7 +249,7 @@ RoomScene.prototype._startCloudSync = function () {
         }
       })
       .catch(function () {})
-  }, 1000)
+  }, 500)
 }
 
 RoomScene.prototype._onRoomJoined = function (roomData) {
@@ -311,7 +336,7 @@ RoomScene.prototype._bindNetworkEvents = function () {
       self.render()
     } else if (data.type === 'gameInit' && !self.isHost) {
       // 非房主收到游戏初始化数据，跳入游戏
-      var GameScene = require('./game')
+      var GameScene = getGameScene(self.gameType)
       self.sceneManager.pushScene(GameScene, {
         players: data.data.players || data.players || self.players,
         settings: data.data.settings || data.settings || self.settings,
@@ -340,6 +365,11 @@ RoomScene.prototype.render = function () {
   this.drawBottomButtons(ctx, W, H)
   this.drawChatIcon(ctx, W, H)
 
+  if (this.showWordPoolEditor) {
+    this.touchAreas = []  // 编辑器打开时清除底层触摸区域
+    this.drawWordPoolEditor(ctx, W, H)
+  }
+
   if (this.toastMsg) {
     this.drawToast(ctx, W, H)
   }
@@ -361,7 +391,6 @@ RoomScene.prototype.drawHeader = function (ctx, W) {
 
   var icons = [
     { symbol: '←', action: 'back' },
-    { symbol: '?', action: 'help' },
     { symbol: '↻', action: 'refresh' }
   ]
 
@@ -476,7 +505,7 @@ RoomScene.prototype.drawPlayerArea = function (ctx, W) {
     var sy = areaY + slotMargin + row * (slotH + slotMargin)
 
     // 固定组队模式下，前半红队，后半蓝队
-    var isFixedTeam = self.settings.teamMode.value === '固定组队'
+    var isFixedTeam = self.settings.teamMode && self.settings.teamMode.value === '固定组队'
     var halfCount = Math.ceil(maxPlayers / 2)
     var isTeamA = i < halfCount
 
@@ -589,48 +618,84 @@ RoomScene.prototype.drawBottomButtons = function (ctx, W, H) {
   var bottomY = this._playerAreaBottom + rpx(20)
 
   if (this.isHost) {
-    // 房主：添加AI + 退出游戏 + 开始游戏
+    // 房主按钮布局
     var leftBtnW = (W - btnMargin * 2 - gap) * 0.45
     var rightBtnW = (W - btnMargin * 2 - gap) * 0.55
-    var leftBtnH = rpx(48)
-    var rightBtnH = leftBtnH * 2 + gap
+    var leftBtnH = rpx(38)
     var leftX = btnMargin
     var rightX = leftX + leftBtnW + gap
 
+    // 添加AI
     drawButton(ctx, leftX, bottomY, leftBtnW, leftBtnH, '添加AI', {
       fill: '#3a5068', stroke: '#2a4058', lineWidth: rpx(1.5),
-      fontSize: rpx(16), fontColor: '#ffffff', fontWeight: 'bold', radius: rpx(10)
+      fontSize: rpx(14), fontColor: '#ffffff', fontWeight: 'bold', radius: rpx(10)
     })
     this.touchAreas.push({ x: leftX, y: bottomY, width: leftBtnW, height: leftBtnH, action: 'addAI' })
 
-    var exitY = bottomY + leftBtnH + gap
+    // 编辑词库（仅截码战）
+    var row2Y = bottomY + leftBtnH + gap
+    if (this.gameType === 'decrypto') {
+      var poolLabel = this.customPool ? '词库(自定义)' : '编辑词库'
+      drawButton(ctx, leftX, row2Y, leftBtnW, leftBtnH, poolLabel, {
+        fill: this.customPool ? '#4a6848' : '#5a5068',
+        stroke: this.customPool ? '#3a5838' : '#4a4058',
+        lineWidth: rpx(1.5),
+        fontSize: rpx(13), fontColor: '#ffffff', fontWeight: 'bold', radius: rpx(10)
+      })
+      this.touchAreas.push({ x: leftX, y: row2Y, width: leftBtnW, height: leftBtnH, action: 'editWordPool' })
+    }
+
+    // 退出游戏
+    var exitY = row2Y + leftBtnH + gap
     drawButton(ctx, leftX, exitY, leftBtnW, leftBtnH, '退出游戏', {
       fill: COLORS.btnWhiteBg, stroke: '#ccd5de', lineWidth: rpx(1.5),
-      fontSize: rpx(16), fontColor: COLORS.btnWhiteText, fontWeight: 'bold', radius: rpx(10)
+      fontSize: rpx(14), fontColor: COLORS.btnWhiteText, fontWeight: 'bold', radius: rpx(10)
     })
     this.touchAreas.push({ x: leftX, y: exitY, width: leftBtnW, height: leftBtnH, action: 'exit' })
 
-    drawButton(ctx, rightX, bottomY, rightBtnW, rightBtnH, '开始游戏', {
+    // 开始游戏（右侧大按钮）
+    var rightBtnH2 = exitY + leftBtnH - bottomY
+    drawButton(ctx, rightX, bottomY, rightBtnW, rightBtnH2, '开始游戏', {
       fill: COLORS.btnRedBg, stroke: '#c0392b', lineWidth: rpx(1.5),
       fontSize: rpx(24), fontColor: COLORS.btnRedText, fontWeight: 'bold', radius: rpx(14)
     })
-    this.touchAreas.push({ x: rightX, y: bottomY, width: rightBtnW, height: rightBtnH, action: 'startGame' })
+    this.touchAreas.push({ x: rightX, y: bottomY, width: rightBtnW, height: rightBtnH2, action: 'startGame' })
   } else {
-    // 非房主：只显示退出游戏 + 等待提示
-    var fullW = W - btnMargin * 2
+    // 非房主：与房主布局镜像，但开始游戏改为等待提示
+    var leftBtnW2 = (W - btnMargin * 2 - gap) * 0.45
+    var rightBtnW2 = (W - btnMargin * 2 - gap) * 0.55
+    var leftBtnH2 = rpx(38)
+    var leftX2 = btnMargin
+    var rightX2 = leftX2 + leftBtnW2 + gap
 
-    // 等待房主开始提示
-    drawText(ctx, '等待房主开始游戏...', W / 2, bottomY + rpx(15), {
-      fontSize: rpx(14), color: '#8899aa', fontWeight: 'bold',
+    // 玩家数量信息
+    var playerInfo = '玩家 ' + this.players.length + '/' + this.settings.maxPlayers.value
+    drawButton(ctx, leftX2, bottomY, leftBtnW2, leftBtnH2, playerInfo, {
+      fill: '#3a5068', stroke: '#2a4058', lineWidth: rpx(1.5),
+      fontSize: rpx(13), fontColor: '#ffffff', fontWeight: 'bold', radius: rpx(10)
+    })
+
+    // 退出房间
+    var row2Y2 = bottomY + leftBtnH2 + gap
+    drawButton(ctx, leftX2, row2Y2, leftBtnW2, leftBtnH2, '退出房间', {
+      fill: COLORS.btnWhiteBg, stroke: '#ccd5de', lineWidth: rpx(1.5),
+      fontSize: rpx(14), fontColor: COLORS.btnWhiteText, fontWeight: 'bold', radius: rpx(10)
+    })
+    this.touchAreas.push({ x: leftX2, y: row2Y2, width: leftBtnW2, height: leftBtnH2, action: 'exit' })
+
+    // 右侧大区域：等待房主开始
+    var rightBtnH3 = row2Y2 + leftBtnH2 - bottomY
+    drawRoundRect(ctx, rightX2, bottomY, rightBtnW2, rightBtnH3, rpx(14), {
+      fill: '#aabbcc', stroke: '#99aabb', lineWidth: rpx(1.5)
+    })
+    drawText(ctx, '等待房主', rightX2 + rightBtnW2 / 2, bottomY + rightBtnH3 / 2 - rpx(10), {
+      fontSize: rpx(18), color: '#555566', fontWeight: 'bold',
       textAlign: 'center', textBaseline: 'middle'
     })
-
-    var exitBtnY = bottomY + rpx(40)
-    drawButton(ctx, btnMargin, exitBtnY, fullW, rpx(48), '退出房间', {
-      fill: COLORS.btnWhiteBg, stroke: '#ccd5de', lineWidth: rpx(1.5),
-      fontSize: rpx(16), fontColor: COLORS.btnWhiteText, fontWeight: 'bold', radius: rpx(10)
+    drawText(ctx, '开始游戏...', rightX2 + rightBtnW2 / 2, bottomY + rightBtnH3 / 2 + rpx(12), {
+      fontSize: rpx(14), color: '#778899',
+      textAlign: 'center', textBaseline: 'middle'
     })
-    this.touchAreas.push({ x: btnMargin, y: exitBtnY, width: fullW, height: rpx(48), action: 'exit' })
   }
 }
 
@@ -683,7 +748,43 @@ RoomScene.prototype.showToast = function (msg, duration) {
 
 RoomScene.prototype.bindEvents = function () {
   var self = this
+  this._wpLastTouchY = 0
+  this._wpDragging = false
+  this._wpDragMoved = false
+
+  this._onTouchStart = function (e) {
+    if (e.touches.length === 1 && self.showWordPoolEditor) {
+      self._wpLastTouchY = e.touches[0].clientY
+      self._wpDragging = true
+      self._wpDragMoved = false
+    }
+  }
+  wx.onTouchStart(this._onTouchStart)
+
+  this._onTouchMove = function (e) {
+    if (self._wpDragging && self.showWordPoolEditor && e.touches.length === 1) {
+      var dy = e.touches[0].clientY - self._wpLastTouchY
+      self._wpLastTouchY = e.touches[0].clientY
+      if (Math.abs(dy) > 2) self._wpDragMoved = true
+      self._wpScrollY = (self._wpScrollY || 0) + dy
+      // 限制范围
+      if (self._wpScrollY > 0) self._wpScrollY = 0
+      var wordPool = require('../game/word-pool')
+      var maxScroll = -(wordPool.CATEGORIES.length * rpx(60) - rpx(250))
+      if (self._wpScrollY < maxScroll) self._wpScrollY = maxScroll
+      self.render()
+    }
+  }
+  wx.onTouchMove(this._onTouchMove)
+
   this._onTouchEnd = function (e) {
+    if (self._wpDragging && self._wpDragMoved) {
+      self._wpDragging = false
+      self._wpDragMoved = false
+      return  // 是滚动操作，不触发点击
+    }
+    self._wpDragging = false
+    self._wpDragMoved = false
     if (!e.touches.length && e.changedTouches.length) {
       var touch = e.changedTouches[0]
       self.handleTouch(touch.clientX, touch.clientY)
@@ -707,7 +808,8 @@ RoomScene.prototype.onAction = function (area) {
   switch (area.action) {
     case 'back':
     case 'exit':
-      gameServer.leaveRoom().catch(function () {})
+      // 软退出：保存活跃房间信息，不销毁云端房间
+      this._saveActiveRoom()
       if (this.sceneManager && this.sceneManager.canGoBack()) {
         this.sceneManager.popScene()
       }
@@ -728,15 +830,41 @@ RoomScene.prototype.onAction = function (area) {
       break
 
     case 'refresh':
-      gameServer.getRoomInfo()
-        .then(function (info) {
-          if (info) {
-            self._syncPlayers(info)
-            self.render()
-            self.showToast('已刷新')
-          }
-        })
-        .catch(function () { self.showToast('刷新失败') })
+      // 从云端拉取最新房间状态
+      if (self.roomId) {
+        self.showToast('刷新中...')
+        roomRegistry.findRoom(self.roomId)
+          .then(function (room) {
+            if (room) {
+              if (room.players) self.players = room.players
+              if (room.settings) {
+                var keys = Object.keys(room.settings)
+                for (var ri = 0; ri < keys.length; ri++) {
+                  var rk = keys[ri]
+                  if (self.settings[rk] && room.settings[rk]) {
+                    self.settings[rk].value = room.settings[rk].value
+                  }
+                }
+              }
+              self.render()
+              self.showToast('已刷新')
+            } else {
+              self.showToast('房间不存在')
+            }
+          })
+          .catch(function () { self.showToast('刷新失败') })
+      } else {
+        // 尝试联机刷新
+        gameServer.getRoomInfo()
+          .then(function (info) {
+            if (info) {
+              self._syncPlayers(info)
+              self.render()
+              self.showToast('已刷新')
+            }
+          })
+          .catch(function () { self.showToast('刷新失败') })
+      }
       break
 
     case 'setting':
@@ -760,15 +888,18 @@ RoomScene.prototype.onAction = function (area) {
         this.showToast('只有房主可以开始游戏')
         return
       }
-      if (this.players.length < 4) {
-        this.showToast('人数不足，至少需要 4 人')
+      var minPlayers = this.gameType === 'brass' ? 2 : 4
+      if (this.players.length < minPlayers) {
+        this.showToast('人数不足，至少需要 ' + minPlayers + ' 人')
       } else {
         var hasRealPlayers = this.players.some(function (p) { return !p.isAI && !p.isHost })
-        var GameScene = require('./game')
+        var GameScene = getGameScene(self.gameType)
         var gameParams = {
           players: self.players,
           settings: self.settings,
           roomId: self.roomId,
+          gameType: self.gameType,
+          customPool: self.customPool || null,
           myClientId: gameServer.clientId || self.players[0].clientId
         }
 
@@ -779,6 +910,9 @@ RoomScene.prototype.onAction = function (area) {
             gameParams: gameParams
           })
         }
+
+        // 保存活跃房间（游戏中返回主界面后可以重连）
+        self._saveActiveRoom()
 
         if (hasRealPlayers && self.isConnected) {
           self.showToast('正在启动游戏...')
@@ -804,6 +938,46 @@ RoomScene.prototype.onAction = function (area) {
     case 'chat':
       this.showToast('聊天功能开发中')
       break
+
+    case 'editWordPool':
+      this._openWordPoolEditor()
+      break
+
+    case 'toggleCategory':
+      this._toggleCategory(area.categoryId)
+      break
+
+    case 'wpSelectAll':
+      var wpAll = require('../game/word-pool')
+      this.selectedCategories = []
+      for (var ai = 0; ai < wpAll.CATEGORIES.length; ai++) {
+        this.selectedCategories.push(wpAll.CATEGORIES[ai].id)
+      }
+      this.render()
+      break
+
+    case 'wpDeselectAll':
+      this.selectedCategories = []
+      this.render()
+      break
+
+    case 'saveWordPool':
+      this._saveWordPool()
+      break
+
+    case 'resetWordPool':
+      this.customPool = null
+      this.selectedCategories = null
+      this.showWordPoolEditor = false
+      this._saveLocalWordCategories()
+      this.showToast('已恢复默认词库')
+      this.render()
+      break
+
+    case 'closeWordPool':
+      this.showWordPoolEditor = false
+      this.render()
+      break
   }
 }
 
@@ -814,6 +988,7 @@ RoomScene.prototype.toggleSetting = function (key) {
   var currentIndex = setting.options.indexOf(setting.value)
   var nextIndex = (currentIndex + 1) % setting.options.length
   setting.value = setting.options[nextIndex]
+  this._saveLocalSettings()
   this.render()
 
   // 同步到云端
@@ -840,6 +1015,8 @@ RoomScene.prototype.addAIPlayer = function () {
     isAI: true,
     avatar: null
   })
+  // 标记本地刚做了修改，暂时跳过云同步覆盖
+  this._localChangeTs = Date.now()
   this.showToast('已添加 AI-' + aiIndex)
   // 同步到房间注册表
   if (this.roomId) {
@@ -848,9 +1025,288 @@ RoomScene.prototype.addAIPlayer = function () {
   this.render()
 }
 
+// ========== 活跃房间保存（软退出时用） ==========
+
+RoomScene.prototype._saveActiveRoom = function () {
+  try {
+    wx.setStorageSync('activeRoom_' + this.gameType, {
+      roomId: this.roomId,
+      gameType: this.gameType,
+      isHost: this.isHost,
+      players: this.players,
+      settings: this.settings
+    })
+  } catch (e) {
+    console.warn('[房间] 保存活跃房间失败', e)
+  }
+}
+
+RoomScene.prototype._clearActiveRoom = function () {
+  try {
+    wx.removeStorageSync('activeRoom_' + this.gameType)
+  } catch (e) {}
+}
+
+// ========== 本地存储 ==========
+
+RoomScene.prototype._getStorageKey = function (suffix) {
+  return 'room_' + this.gameType + '_' + suffix
+}
+
+RoomScene.prototype._loadLocalSettings = function () {
+  try {
+    // 恢复房间设置
+    var savedSettings = wx.getStorageSync(this._getStorageKey('settings'))
+    if (savedSettings) {
+      var keys = Object.keys(savedSettings)
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i]
+        if (this.settings[k] && savedSettings[k]) {
+          // 验证值在选项列表中
+          if (this.settings[k].options && this.settings[k].options.indexOf(savedSettings[k]) >= 0) {
+            this.settings[k].value = savedSettings[k]
+          }
+        }
+      }
+    }
+
+    // 恢复词库选择（仅截码战）
+    if (this.gameType === 'decrypto') {
+      var savedCats = wx.getStorageSync(this._getStorageKey('wordCategories'))
+      if (savedCats && savedCats.length > 0) {
+        this.selectedCategories = savedCats
+        var wordPool = require('../game/word-pool')
+        this.customPool = wordPool.buildPoolFromCategories(savedCats)
+        // 如果全选了就清除自定义
+        if (savedCats.length >= wordPool.CATEGORIES.length) {
+          this.customPool = null
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[房间] 读取本地设置失败', e)
+  }
+}
+
+RoomScene.prototype._saveLocalSettings = function () {
+  try {
+    // 保存房间设置值
+    var values = {}
+    var keys = Object.keys(this.settings)
+    for (var i = 0; i < keys.length; i++) {
+      values[keys[i]] = this.settings[keys[i]].value
+    }
+    wx.setStorageSync(this._getStorageKey('settings'), values)
+  } catch (e) {
+    console.warn('[房间] 保存设置失败', e)
+  }
+}
+
+RoomScene.prototype._saveLocalWordCategories = function () {
+  try {
+    if (this.selectedCategories) {
+      wx.setStorageSync(this._getStorageKey('wordCategories'), this.selectedCategories)
+    } else {
+      wx.removeStorageSync(this._getStorageKey('wordCategories'))
+    }
+  } catch (e) {
+    console.warn('[房间] 保存词库失败', e)
+  }
+}
+
+// ========== 词库编辑器 ==========
+
+RoomScene.prototype._openWordPoolEditor = function () {
+  var wordPool = require('../game/word-pool')
+  // 如果还没有选过，默认全选
+  if (!this.selectedCategories) {
+    this.selectedCategories = []
+    for (var i = 0; i < wordPool.CATEGORIES.length; i++) {
+      this.selectedCategories.push(wordPool.CATEGORIES[i].id)
+    }
+  }
+  this.showWordPoolEditor = true
+  this._wpScrollY = 0
+  this.render()
+}
+
+RoomScene.prototype._saveWordPool = function () {
+  var wordPool = require('../game/word-pool')
+  if (!this.selectedCategories || this.selectedCategories.length === 0) {
+    this.showToast('请至少选择一个类别')
+    return
+  }
+  var pool = wordPool.buildPoolFromCategories(this.selectedCategories)
+  if (pool.length < 8) {
+    this.showToast('词库至少需要8个词（当前' + pool.length + '个）')
+    return
+  }
+  // 如果全选了就不传自定义
+  if (this.selectedCategories.length === wordPool.CATEGORIES.length) {
+    this.customPool = null
+  } else {
+    this.customPool = pool
+  }
+  this.showWordPoolEditor = false
+  this._saveLocalWordCategories()
+  this.showToast('词库已更新（' + pool.length + '个词）')
+  this.render()
+}
+
+RoomScene.prototype._toggleCategory = function (catId) {
+  if (!this.selectedCategories) return
+  var idx = this.selectedCategories.indexOf(catId)
+  if (idx >= 0) {
+    this.selectedCategories.splice(idx, 1)
+  } else {
+    this.selectedCategories.push(catId)
+  }
+  this.render()
+}
+
+RoomScene.prototype.drawWordPoolEditor = function (ctx, W, H) {
+  var wordPool = require('../game/word-pool')
+  var categories = wordPool.CATEGORIES
+
+  // 遮罩
+  ctx.save()
+  ctx.fillStyle = 'rgba(0,0,0,0.7)'
+  ctx.fillRect(0, 0, W, H)
+  ctx.restore()
+
+  var panelW = W - rpx(20)
+  var panelH = H - rpx(60)
+  var px = rpx(10)
+  var py = rpx(30)
+
+  drawRoundRect(ctx, px, py, panelW, panelH, rpx(14), {
+    fill: '#ffffff', stroke: '#cccccc', lineWidth: rpx(1)
+  })
+
+  // 标题栏
+  drawText(ctx, '选择词库类别', px + panelW / 2, py + rpx(18), {
+    fontSize: rpx(16), color: '#1a1a2e', fontWeight: 'bold',
+    textAlign: 'center', textBaseline: 'middle'
+  })
+
+  // 统计
+  var selected = this.selectedCategories || []
+  var totalWords = 0
+  for (var ti = 0; ti < categories.length; ti++) {
+    if (selected.indexOf(categories[ti].id) >= 0) totalWords += categories[ti].words.length
+  }
+  drawText(ctx, '已选 ' + selected.length + '/' + categories.length + ' 类  共 ' + totalWords + ' 词', px + panelW / 2, py + rpx(34), {
+    fontSize: rpx(10), color: totalWords >= 8 ? '#27ae60' : '#e74c3c',
+    textAlign: 'center', textBaseline: 'middle'
+  })
+
+  // 类别列表区域
+  var listY = py + rpx(48)
+  var listH = panelH - rpx(96)
+  var rowH = rpx(56)
+  var rowGap = rpx(4)
+
+  // 裁剪列表区域
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(px + rpx(8), listY, panelW - rpx(16), listH)
+  ctx.clip()
+
+  var scrollY = this._wpScrollY || 0
+
+  for (var i = 0; i < categories.length; i++) {
+    var cat = categories[i]
+    var ry = listY + scrollY + i * (rowH + rowGap)
+
+    // 跳过不可见的行
+    if (ry + rowH < listY || ry > listY + listH) continue
+
+    var isChecked = selected.indexOf(cat.id) >= 0
+
+    // 行背景
+    drawRoundRect(ctx, px + rpx(10), ry, panelW - rpx(20), rowH, rpx(8), {
+      fill: isChecked ? '#eef8ee' : '#f8f8f8',
+      stroke: isChecked ? '#5a9a5a' : '#e0e0e0',
+      lineWidth: rpx(isChecked ? 1.5 : 1)
+    })
+
+    // 勾选框
+    var cbX = px + rpx(18)
+    var cbY = ry + rpx(10)
+    var cbSize = rpx(18)
+
+    drawRoundRect(ctx, cbX, cbY, cbSize, cbSize, rpx(3), {
+      fill: isChecked ? '#3a7a5a' : '#ffffff',
+      stroke: isChecked ? '#2a6a4a' : '#cccccc',
+      lineWidth: rpx(1.5)
+    })
+    if (isChecked) {
+      drawText(ctx, '\u2713', cbX + cbSize / 2, cbY + cbSize / 2, {
+        fontSize: rpx(13), color: '#ffffff', fontWeight: 'bold',
+        textAlign: 'center', textBaseline: 'middle'
+      })
+    }
+
+    // 类别名
+    drawText(ctx, cat.name, cbX + cbSize + rpx(8), ry + rpx(12), {
+      fontSize: rpx(14), color: '#1a1a2e', fontWeight: 'bold'
+    })
+
+    // 词数
+    drawText(ctx, cat.words.length + '词', px + panelW - rpx(20), ry + rpx(12), {
+      fontSize: rpx(11), color: '#888888', textAlign: 'right'
+    })
+
+    // 词语预览（前几个）
+    var preview = cat.words.slice(0, 6).join('、')
+    if (cat.words.length > 6) preview += '...'
+    drawText(ctx, preview, cbX + cbSize + rpx(8), ry + rpx(32), {
+      fontSize: rpx(9), color: '#999999',
+      maxWidth: panelW - rpx(60)
+    })
+
+    // 点击区域
+    this.touchAreas.push({
+      x: px + rpx(10), y: ry, width: panelW - rpx(20), height: rowH,
+      action: 'toggleCategory', categoryId: cat.id
+    })
+  }
+
+  ctx.restore()
+
+  // 底部按钮
+  var btnY = py + panelH - rpx(42)
+  var btnH = rpx(34)
+  var btn3W = (panelW - rpx(32)) / 3
+
+  // 全选/全不选
+  var allSelected = selected.length === categories.length
+  drawButton(ctx, px + rpx(8), btnY, btn3W, btnH, allSelected ? '全不选' : '全选', {
+    fill: '#eeeeee', stroke: '#cccccc', lineWidth: rpx(1),
+    fontSize: rpx(12), fontColor: '#555555', fontWeight: 'bold', radius: rpx(8)
+  })
+  this.touchAreas.push({ x: px + rpx(8), y: btnY, width: btn3W, height: btnH, action: allSelected ? 'wpDeselectAll' : 'wpSelectAll' })
+
+  // 取消
+  drawButton(ctx, px + rpx(8) + btn3W + rpx(8), btnY, btn3W, btnH, '取消', {
+    fill: '#eeeeee', stroke: '#cccccc', lineWidth: rpx(1),
+    fontSize: rpx(12), fontColor: '#555555', fontWeight: 'bold', radius: rpx(8)
+  })
+  this.touchAreas.push({ x: px + rpx(8) + btn3W + rpx(8), y: btnY, width: btn3W, height: btnH, action: 'closeWordPool' })
+
+  // 确认
+  drawButton(ctx, px + rpx(8) + (btn3W + rpx(8)) * 2, btnY, btn3W, btnH, '确认', {
+    fill: '#3a7a5a', stroke: '#2a6a4a', lineWidth: rpx(1),
+    fontSize: rpx(14), fontColor: '#ffffff', fontWeight: 'bold', radius: rpx(8)
+  })
+  this.touchAreas.push({ x: px + rpx(8) + (btn3W + rpx(8)) * 2, y: btnY, width: btn3W, height: btnH, action: 'saveWordPool' })
+}
+
 // ========== 销毁 ==========
 
 RoomScene.prototype.destroy = function () {
+  if (this._onTouchStart) wx.offTouchStart(this._onTouchStart)
+  if (this._onTouchMove) wx.offTouchMove(this._onTouchMove)
   if (this._onTouchEnd) wx.offTouchEnd(this._onTouchEnd)
   if (this.toastTimer) clearTimeout(this.toastTimer)
   if (this._cloudSyncTimer) clearInterval(this._cloudSyncTimer)

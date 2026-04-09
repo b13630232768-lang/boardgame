@@ -121,7 +121,8 @@ function updateRoom(roomId, data) {
         gameStarted: (data.gameStarted !== undefined) ? data.gameStarted : (base.gameStarted || false),
         gameParams: data.gameParams || base.gameParams || null,
         gameState: (data.gameState !== undefined) ? data.gameState : (base.gameState || null),
-        pendingAction: (data.pendingAction !== undefined) ? data.pendingAction : (base.pendingAction || null)
+        pendingAction: (data.pendingAction !== undefined) ? data.pendingAction : (base.pendingAction || null),
+        reaction: (data.reaction !== undefined) ? data.reaction : (base.reaction || null)
       }
 
       return col.add({ data: newDoc })

@@ -20,7 +20,6 @@ var ai = require('./ai')
 // 游戏阶段
 var PHASE = {
   SETUP: 'setup',
-  WORD_SELECT: 'wordSelect',
   ENCRYPT: 'encrypt',
   DECRYPT: 'decrypt',
   INTERCEPT: 'intercept',
@@ -52,13 +51,14 @@ function DecryptoEngine(params) {
   this.maxRounds = parseInt((this.settings.endRound && this.settings.endRound.value) || '8')
   this.roundTime = parseInt((this.settings.roundTime && this.settings.roundTime.value) || '180')
 
-  // 分队：前半红队，后半蓝队
-  var half = Math.floor(this.players.length / 2)
+  // 分队：自动平衡，保证两边人数差不大于1
+  var half = Math.ceil(this.players.length / 2)
   this.teamA = { name: '红队', players: this.players.slice(0, half), words: [], score: { intercept: 0, miss: 0 }, history: [] }
   this.teamB = { name: '蓝队', players: this.players.slice(half), words: [], score: { intercept: 0, miss: 0 }, history: [] }
 
-  // 发词：每队4个关键词
-  var allWords = wordPool.pickWords(8)
+  // 发词：每队4个关键词（支持自定义词库）
+  var customPool = params.customPool || null
+  var allWords = customPool ? wordPool.pickWordsFromPool(customPool, 8) : wordPool.pickWords(8)
   this.teamA.words = allWords.slice(0, 4)
   this.teamB.words = allWords.slice(4, 8)
 
@@ -66,12 +66,6 @@ function DecryptoEngine(params) {
   this.round = 0
   this.phase = PHASE.SETUP
   this.winner = null
-
-  // 选词阶段状态
-  this.wordSelect = {
-    rerolled: { teamA: [false, false, false, false], teamB: [false, false, false, false] },
-    confirmed: { teamA: false, teamB: false }
-  }
 
   // 当前轮数据
   this.currentRound = null
@@ -89,48 +83,6 @@ function DecryptoEngine(params) {
  */
 DecryptoEngine.prototype.start = function () {
   this.round = 0
-  this.phase = PHASE.WORD_SELECT
-  this.timeLeft = 10
-  this._emit('phaseChange', { phase: PHASE.WORD_SELECT, round: 0, timeLeft: 10 })
-  this.startTimer()
-}
-
-/**
- * 选词阶段：重新随机某个词
- */
-DecryptoEngine.prototype.rerollWord = function (teamKey, wordIndex) {
-  if (this.phase !== PHASE.WORD_SELECT) return false
-  if (wordIndex < 0 || wordIndex > 3) return false
-  if (this.wordSelect.rerolled[teamKey][wordIndex]) return false
-
-  var allWords = this.teamA.words.concat(this.teamB.words)
-  var team = teamKey === 'teamA' ? this.teamA : this.teamB
-  team.words[wordIndex] = wordPool.pickOneExcluding(allWords)
-  this.wordSelect.rerolled[teamKey][wordIndex] = true
-
-  this._emit('wordRerolled', { team: teamKey, index: wordIndex, word: team.words[wordIndex] })
-  return true
-}
-
-/**
- * 选词阶段：确认词汇
- */
-DecryptoEngine.prototype.confirmWords = function (teamKey) {
-  if (this.phase !== PHASE.WORD_SELECT) return false
-  this.wordSelect.confirmed[teamKey] = true
-  this._emit('wordsConfirmed', { team: teamKey })
-
-  if (this.wordSelect.confirmed.teamA && this.wordSelect.confirmed.teamB) {
-    this.stopTimer()
-    this._endWordSelect()
-  }
-  return true
-}
-
-/**
- * 结束选词阶段，进入第一轮
- */
-DecryptoEngine.prototype._endWordSelect = function () {
   this.nextRound()
 }
 
@@ -222,10 +174,6 @@ DecryptoEngine.prototype.stopTimer = function () {
  */
 DecryptoEngine.prototype.onTimeUp = function () {
   var rd = this.currentRound
-  if (this.phase === PHASE.WORD_SELECT) {
-    this._endWordSelect()
-    return
-  }
   if (this.phase === PHASE.ENCRYPT) {
     if (!rd.teamA.cluesReady) {
       for (var i = 0; i < 3; i++) { if (!rd.teamA.clues[i]) rd.teamA.clues[i] = '...' }
@@ -415,7 +363,9 @@ DecryptoEngine.prototype.resolveRound = function () {
     if (interceptBSuccess) this.teamB.score.intercept++
   }
 
-  // 记录历史
+  // 记录历史（含加密者名字）
+  var encryptorA = this.teamA.players[rd.teamA.encryptorIndex]
+  var encryptorB = this.teamB.players[rd.teamB.encryptorIndex]
   this.teamA.history.push({
     round: this.round,
     code: rd.teamA.code,
@@ -423,7 +373,8 @@ DecryptoEngine.prototype.resolveRound = function () {
     teamGuess: rd.teamA.teamGuess,
     correct: teamACorrect,
     interceptGuess: rd.teamA.interceptGuess,
-    interceptSuccess: interceptASuccess
+    interceptSuccess: interceptASuccess,
+    encryptorName: encryptorA ? encryptorA.name : '?'
   })
   this.teamB.history.push({
     round: this.round,
@@ -432,7 +383,8 @@ DecryptoEngine.prototype.resolveRound = function () {
     teamGuess: rd.teamB.teamGuess,
     correct: teamBCorrect,
     interceptGuess: rd.teamB.interceptGuess,
-    interceptSuccess: interceptBSuccess
+    interceptSuccess: interceptBSuccess,
+    encryptorName: encryptorB ? encryptorB.name : '?'
   })
 
   var result = {
@@ -603,7 +555,6 @@ DecryptoEngine.prototype.exportState = function () {
       })
     },
     currentRound: this.currentRound,
-    wordSelect: this.wordSelect,
     ts: Date.now()
   }
 }
@@ -631,9 +582,6 @@ DecryptoEngine.prototype.importState = function (state) {
   }
   if (state.currentRound) {
     this.currentRound = state.currentRound
-  }
-  if (state.wordSelect) {
-    this.wordSelect = state.wordSelect
   }
 }
 

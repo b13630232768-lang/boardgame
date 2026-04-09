@@ -48,6 +48,7 @@ function FindRoomScene(ctx, canvas, sceneManager, params) {
   this.statusMsg = ''        // 查找结果提示
   this.statusColor = COLORS.lightText
   this.foundRoom = null      // 找到的房间数据
+  this.gameType = params.gameType || 'decrypto'
 
   // 数字键盘
   this.numKeys = ['1','2','3','4','5','6','7','8','9','','0','<']
@@ -222,6 +223,17 @@ FindRoomScene.prototype.drawNumpad = function (ctx, W) {
       action: 'findRoom'
     })
   }
+
+  // 创建房间按钮
+  var createY = joinY + joinH + rpx(12)
+  drawButton(ctx, startX, createY, joinW, rpx(42), '创建房间', {
+    fill: '#3a5068', stroke: '#2a4058', lineWidth: rpx(1.5),
+    fontSize: rpx(16), fontColor: '#ffffff', fontWeight: 'bold', radius: rpx(10)
+  })
+  this.touchAreas.push({
+    x: startX, y: createY, width: joinW, height: rpx(42),
+    action: 'createRoom'
+  })
 }
 
 // ========== 查找结果 ==========
@@ -301,6 +313,13 @@ FindRoomScene.prototype.onAction = function (area) {
 
     case 'findRoom':
       this.doFindRoom()
+      break
+
+    case 'createRoom':
+      var RoomScene = require('./room')
+      if (this.sceneManager) {
+        this.sceneManager.pushScene(RoomScene, { isHost: true, gameType: this.gameType })
+      }
       break
   }
 }

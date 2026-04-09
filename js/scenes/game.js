@@ -54,7 +54,6 @@ var COLORS = {
 }
 
 var PHASE_NAMES = {}
-PHASE_NAMES[PHASE.WORD_SELECT] = '选词阶段'
 PHASE_NAMES[PHASE.ENCRYPT] = '加密阶段'
 PHASE_NAMES[PHASE.DECRYPT] = '猜测阶段'
 PHASE_NAMES[PHASE.REVEAL] = '结算中...'
@@ -92,23 +91,49 @@ function GameScene(ctx, canvas, sceneManager, params) {
   this.activeInput = -1
   this.showingPage = 0
   this.showingOpponentWords = false  // 底部关键词：false=己方, true=对方(隐藏)
+  this._submitted = false  // 当前阶段是否已提交
 
   // 游戏状态（非房主从云端同步）
   this.gameState = null
+  this._isRejoin = params.isRejoin || false
 
   if (this.isHost) {
-    // 房主：创建并运行引擎
+    // 房主：创建引擎
     this.engine = new DecryptoEngine({
       players: params.players,
-      settings: params.settings
+      settings: params.settings,
+      customPool: params.customPool || null
     })
     this._bindEngineEvents()
-    this.engine.start()
+
+    if (this._isRejoin && this.roomId) {
+      // 重连模式：从云端拉取已有游戏状态
+      var self_init = this
+      var roomRegistry_init = require('../network/room-registry')
+      roomRegistry_init.findRoom(this.roomId)
+        .then(function (room) {
+          if (room && room.gameState) {
+            console.log('[游戏] 房主重连，恢复云端状态')
+            self_init.engine.importState(room.gameState)
+            self_init.engine.startTimer()
+            self_init.render()
+          } else {
+            console.log('[游戏] 房主重连但无云端状态，重新开始')
+            self_init.engine.start()
+          }
+        })
+        .catch(function () {
+          self_init.engine.start()
+        })
+    } else {
+      this.engine.start()
+    }
   } else {
     // 非房主：创建引擎但不 start，等待云端状态
     this.engine = new DecryptoEngine({
       players: params.players,
-      settings: params.settings
+      settings: params.settings,
+      customPool: params.customPool || null
     })
     // 不调用 start，等云端同步
   }
@@ -129,22 +154,10 @@ GameScene.prototype._bindEngineEvents = function () {
   this.engine.on('phaseChange', function (data) {
     self.inputValues = ['', '', '']
     self.activeInput = -1
+    self._submitted = false
     if (data && data.phase === PHASE.ENCRYPT && self.engine.isEncryptor(self.myClientId)) {
       self.activeInput = 0
     }
-    if (data && data.phase === PHASE.WORD_SELECT) {
-      self._startWordSelectAnimation()
-    }
-    self.render()
-  })
-
-  this.engine.on('wordRerolled', function () {
-    self._pushStateToCloud()
-    self.render()
-  })
-
-  this.engine.on('wordsConfirmed', function () {
-    self._pushStateToCloud()
     self.render()
   })
 
@@ -170,7 +183,12 @@ GameScene.prototype._bindEngineEvents = function () {
   })
 
   this.engine.on('aiAction', function () {
-    self.render()
+    // 防抖：AI连续行动时不反复全量渲染导致闪烁
+    if (self._aiRenderTimer) clearTimeout(self._aiRenderTimer)
+    self._aiRenderTimer = setTimeout(function () {
+      self._aiRenderTimer = null
+      self.render()
+    }, 300)
   })
 }
 
@@ -202,12 +220,26 @@ GameScene.prototype.render = function () {
 
   this.renderPageToggle(ctx, W)
 
-  if (this.engine.phase === PHASE.WORD_SELECT) {
-    this.renderWordSelectOverlay(ctx, W, H)
+  if (this.engine.phase === PHASE.GAME_OVER && !this._reviewMode) {
+    this.renderGameOver(ctx, W, H)
   }
 
-  if (this.engine.phase === PHASE.GAME_OVER) {
-    this.renderGameOver(ctx, W, H)
+  // 复盘模式下显示退出按钮
+  if (this._reviewMode) {
+    var exitW = rpx(80)
+    var exitH = rpx(28)
+    var exitX = W - exitW - rpx(8)
+    var exitY = T + rpx(6)
+    drawButton(ctx, exitX, exitY, exitW, exitH, '退出游戏', {
+      fill: '#555555', stroke: '#444444', lineWidth: rpx(1),
+      fontSize: rpx(11), fontColor: '#cccccc', fontWeight: 'bold', radius: rpx(6)
+    })
+    this.touchAreas.push({ x: exitX, y: exitY, width: exitW, height: exitH, action: 'exitGame' })
+  }
+
+  // 鲜花/拖鞋弹窗
+  if (this._reactionPopup && this._reactionPopup.visible) {
+    this._renderReactionPopup(ctx, W, H)
   }
 
   if (this.toastMsg) {
@@ -227,8 +259,39 @@ GameScene.prototype.renderTopBar = function () {
   ctx.fillStyle = COLORS.bg
   ctx.fillRect(0, 0, W, barY + barH + rpx(5))
 
-  var barX = rpx(40)
-  var barW = W - rpx(80)
+  // ---- 左侧按钮：← 和 ↻ ----
+  var btnR = rpx(14)
+  var btnY = barY + barH / 2
+  var backX = rpx(18)
+  var refreshX = rpx(48)
+
+  drawCircle(ctx, backX, btnY, btnR, {
+    fill: '#4a5a6a', stroke: '#5a6a7a', lineWidth: rpx(1)
+  })
+  ctx.save()
+  ctx.fillStyle = '#cccccc'
+  ctx.font = 'bold ' + rpx(14) + 'px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('←', backX, btnY)
+  ctx.restore()
+  this.touchAreas.push({ x: backX - btnR, y: btnY - btnR, width: btnR * 2, height: btnR * 2, action: 'back' })
+
+  drawCircle(ctx, refreshX, btnY, btnR, {
+    fill: '#4a5a6a', stroke: '#5a6a7a', lineWidth: rpx(1)
+  })
+  ctx.save()
+  ctx.fillStyle = '#cccccc'
+  ctx.font = 'bold ' + rpx(12) + 'px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('↻', refreshX, btnY)
+  ctx.restore()
+  this.touchAreas.push({ x: refreshX - btnR, y: btnY - btnR, width: btnR * 2, height: btnR * 2, action: 'refresh' })
+
+  // ---- 状态栏 ----
+  var barX = rpx(68)
+  var barW = W - rpx(76)
   drawRoundRect(ctx, barX, barY, barW, barH, rpx(8), {
     fill: COLORS.topBar, stroke: '#4a5a6a', lineWidth: rpx(1)
   })
@@ -297,7 +360,7 @@ GameScene.prototype.renderTeamScores = function (ctx, W) {
 
 GameScene.prototype.renderPhaseProgress = function (ctx, W) {
   var y = T + rpx(102)
-  var h = rpx(36)
+  var h = rpx(52)
   var cardW = (W - rpx(20)) / 2 - rpx(5)
 
   // 红队进度
@@ -324,7 +387,17 @@ GameScene.prototype._drawTeamProgress = function (ctx, x, y, w, h, teamKey) {
   var encryptor = team.players[rdTeam.encryptorIndex]
   var encName = encryptor ? encryptor.name : '?'
 
-  // 单行：加密者 + 状态
+  // 找出猜测者和拦截者
+  var guessers = []
+  var interceptor = encName  // 加密者负责拦截
+  for (var pi = 0; pi < team.players.length; pi++) {
+    if (pi !== rdTeam.encryptorIndex) {
+      guessers.push(team.players[pi].name)
+    }
+  }
+  var guesserNames = guessers.join(',')
+
+  // 状态文字
   var statusText = ''
   if (this.engine.phase === PHASE.ENCRYPT) {
     statusText = rdTeam.cluesReady ? '已提交' : '编写中...'
@@ -336,22 +409,37 @@ GameScene.prototype._drawTeamProgress = function (ctx, x, y, w, h, teamKey) {
     statusText = '结算中'
   }
 
-  drawText(ctx, '密:' + encName, x + rpx(8), y + h / 2, {
-    fontSize: rpx(10), color: COLORS.lightText, textBaseline: 'middle',
-    maxWidth: w / 2 - rpx(12)
-  })
+  var statusColor = (statusText.indexOf('已') >= 0 || statusText === '结算中') ? COLORS.greenOk : COLORS.gold
 
-  var statusColor = (statusText.indexOf('已') >= 0) ? COLORS.greenOk : COLORS.gold
-  drawText(ctx, statusText, x + w - rpx(8), y + h / 2, {
-    fontSize: rpx(10), color: statusColor, fontWeight: 'bold',
+  // 第一行：线索者 + 状态
+  drawText(ctx, '线索:' + encName, x + rpx(6), y + rpx(12), {
+    fontSize: rpx(9), color: '#aaccee', textBaseline: 'middle',
+    maxWidth: w * 0.6 - rpx(10)
+  })
+  drawText(ctx, statusText, x + w - rpx(6), y + rpx(12), {
+    fontSize: rpx(9), color: statusColor, fontWeight: 'bold',
     textAlign: 'right', textBaseline: 'middle'
   })
+
+  // 第二行：猜测者
+  drawText(ctx, '猜测:' + guesserNames, x + rpx(6), y + rpx(26), {
+    fontSize: rpx(8), color: COLORS.lightText, textBaseline: 'middle',
+    maxWidth: w - rpx(12)
+  })
+
+  // 第三行：拦截者（第2轮起）
+  if (this.engine.round >= 2) {
+    drawText(ctx, '拦截:' + interceptor, x + rpx(6), y + rpx(40), {
+      fontSize: rpx(8), color: '#cc8888', textBaseline: 'middle',
+      maxWidth: w - rpx(12)
+    })
+  }
 }
 
 // ========== 密电操作区 ==========
 
 GameScene.prototype.renderActionArea = function (ctx, W) {
-  var y = T + rpx(144)
+  var y = T + rpx(160)
   var areaW = W - rpx(20)
   var phase = this.engine.phase
   var isEncryptor = this.engine.isEncryptor(this.myClientId)
@@ -377,33 +465,27 @@ GameScene.prototype.renderActionArea = function (ctx, W) {
 
   var rdMyTeam = rd[myTeamKey]
 
-  // 标题
-  var title = ''
-  if (phase === PHASE.ENCRYPT) {
-    if (isEncryptor) {
-      title = '你是加密者！密码: ' + rdMyTeam.code.join(' - ')
-    } else {
-      title = '等待加密者给出线索...'
-    }
-  } else if (phase === PHASE.DECRYPT) {
-    if (isEncryptor) {
-      // 加密者在猜测阶段负责拦截对方
-      title = this.engine.round >= 2 ? '拦截对方密码！' : '等待队友猜测...'
-    } else {
-      title = '根据线索猜测己方密码'
-    }
+  // 简洁标题（只在必要时显示）
+  if (phase === PHASE.ENCRYPT && isEncryptor) {
+    drawText(ctx, '密码: ' + rdMyTeam.code.join(' - '), ax + rpx(12), y + rpx(12), {
+      fontSize: rpx(13), color: COLORS.gold, fontWeight: 'bold',
+      maxWidth: areaW - rpx(24)
+    })
   } else if (phase === PHASE.REVEAL) {
-    title = '本轮结算'
+    drawText(ctx, '本轮结算', ax + rpx(12), y + rpx(12), {
+      fontSize: rpx(13), color: COLORS.gold, fontWeight: 'bold'
+    })
   }
-
-  drawText(ctx, title, ax + rpx(12), y + rpx(12), {
-    fontSize: rpx(13), color: COLORS.gold, fontWeight: 'bold',
-    maxWidth: areaW - rpx(24)
-  })
 
   // 显示线索 / 输入框
   if (phase === PHASE.ENCRYPT && isEncryptor) {
-    this._renderClueInputs(ctx, ax, y, areaW, rdMyTeam)
+    if (this._submitted) {
+      drawText(ctx, '线索已提交，等待对方...', ax + areaW / 2, y + areaH / 2, {
+        fontSize: rpx(15), color: COLORS.greenOk, textAlign: 'center', textBaseline: 'middle'
+      })
+    } else {
+      this._renderClueInputs(ctx, ax, y, areaW, rdMyTeam)
+    }
   } else if (phase === PHASE.ENCRYPT && !isEncryptor) {
     if (rdMyTeam.cluesReady) {
       drawText(ctx, '线索已提交，等待进入猜测阶段', ax + areaW / 2, y + areaH / 2, {
@@ -418,7 +500,13 @@ GameScene.prototype.renderActionArea = function (ctx, W) {
     if (isEncryptor) {
       // 加密者：第2轮起拦截对方，第1轮等待
       if (this.engine.round >= 2) {
-        this._renderInterceptArea(ctx, ax, y, areaW, rd, myTeamKey)
+        if (this._submitted) {
+          drawText(ctx, '拦截已提交，等待中...', ax + areaW / 2, y + areaH / 2, {
+            fontSize: rpx(15), color: COLORS.greenOk, textAlign: 'center', textBaseline: 'middle'
+          })
+        } else {
+          this._renderInterceptArea(ctx, ax, y, areaW, rd, myTeamKey)
+        }
       } else {
         drawText(ctx, '等待队友猜测密码...', ax + areaW / 2, y + areaH / 2, {
           fontSize: rpx(14), color: COLORS.lightText, textAlign: 'center', textBaseline: 'middle'
@@ -426,7 +514,13 @@ GameScene.prototype.renderActionArea = function (ctx, W) {
       }
     } else {
       // 非加密者：猜己方密码
-      this._renderDecryptArea(ctx, ax, y, areaW, rdMyTeam, myTeamKey)
+      if (this._submitted) {
+        drawText(ctx, '猜测已提交，等待中...', ax + areaW / 2, y + areaH / 2, {
+          fontSize: rpx(15), color: COLORS.greenOk, textAlign: 'center', textBaseline: 'middle'
+        })
+      } else {
+        this._renderDecryptArea(ctx, ax, y, areaW, rdMyTeam, myTeamKey)
+      }
     }
   } else if (phase === PHASE.REVEAL) {
     this._renderReveal(ctx, ax, y, areaW, areaH, rd, myTeamKey)
@@ -473,7 +567,7 @@ GameScene.prototype._renderClueInputs = function (ctx, ax, y, areaW, rdMyTeam) {
       textBaseline: 'middle', maxWidth: rpx(70)
     })
 
-    // ---- 输入框（行内右侧）----
+    // ---- 输入框（行内右侧）- 直接内联输入 ----
     var inputX = ax + padX + rpx(108)
     var inputY = ry + rpx(6)
     var inputW = areaW - padX * 2 - rpx(114)
@@ -486,11 +580,33 @@ GameScene.prototype._renderClueInputs = function (ctx, ax, y, areaW, rdMyTeam) {
     })
 
     var val = this.inputValues[i] || ''
-    var displayText = val || '输入线索'
-    drawText(ctx, displayText, inputX + rpx(8), inputY + inputH / 2, {
-      fontSize: rpx(13), color: val ? COLORS.darkText : '#999999',
-      textBaseline: 'middle', maxWidth: inputW - rpx(20)
-    })
+    if (val) {
+      drawText(ctx, val, inputX + rpx(8), inputY + inputH / 2, {
+        fontSize: rpx(13), color: COLORS.darkText,
+        textBaseline: 'middle', maxWidth: inputW - rpx(24)
+      })
+    } else if (isActive) {
+      // 激活状态的空框：显示光标闪烁
+      drawText(ctx, '输入线索...', inputX + rpx(8), inputY + inputH / 2, {
+        fontSize: rpx(12), color: '#bbbbbb',
+        textBaseline: 'middle'
+      })
+    } else {
+      drawText(ctx, '输入线索', inputX + rpx(8), inputY + inputH / 2, {
+        fontSize: rpx(12), color: '#999999',
+        textBaseline: 'middle'
+      })
+    }
+
+    // 激活时显示光标
+    if (isActive) {
+      ctx.save()
+      ctx.font = rpx(13) + 'px sans-serif'
+      var textW = val ? Math.min(ctx.measureText(val).width, inputW - rpx(24)) : 0
+      ctx.fillStyle = COLORS.wordCardBg
+      ctx.fillRect(inputX + rpx(8) + textW + rpx(2), inputY + rpx(5), rpx(2), inputH - rpx(10))
+      ctx.restore()
+    }
 
     // 已填写打勾
     if (val) {
@@ -509,39 +625,59 @@ GameScene.prototype._renderClueInputs = function (ctx, ax, y, areaW, rdMyTeam) {
 }
 
 GameScene.prototype._renderDecryptArea = function (ctx, ax, y, areaW, rdMyTeam, myTeamKey) {
-  // 显示线索
-  drawText(ctx, '本轮线索:', ax + rpx(12), y + rpx(32), {
+  drawText(ctx, '根据线索猜测密码:', ax + rpx(12), y + rpx(28), {
     fontSize: rpx(12), color: COLORS.lightText
   })
 
+  var rowH = rpx(42)
+  var rowGap = rpx(4)
+  var startY = y + rpx(40)
+  var padX = rpx(6)
+
   for (var i = 0; i < 3; i++) {
     var clue = rdMyTeam.clues[i] || '...'
-    var cy = y + rpx(50) + i * rpx(24)
+    var ry = startY + i * (rowH + rowGap)
 
-    drawText(ctx, (i + 1) + '. ' + clue, ax + rpx(20), cy, {
-      fontSize: rpx(13), color: COLORS.white, fontWeight: 'bold',
-      maxWidth: areaW - rpx(110)
+    // 行背景
+    drawRoundRect(ctx, ax + padX, ry, areaW - padX * 2, rowH, rpx(6), {
+      fill: '#2e3e4e', stroke: '#4a5a6a', lineWidth: rpx(1)
     })
 
-    // 猜测输入：数字选择
-    var numX = ax + areaW - rpx(80)
-    for (var n = 1; n <= 4; n++) {
-      var nx = numX + (n - 1) * rpx(20)
-      var selected = this.inputValues[i] === '' + n
-      var numR = rpx(8)
+    // 线索编号
+    drawCircle(ctx, ax + padX + rpx(14), ry + rowH / 2, rpx(10), {
+      fill: COLORS.wordCardBg, stroke: '#3a7abf', lineWidth: rpx(1)
+    })
+    drawText(ctx, '' + (i + 1), ax + padX + rpx(14), ry + rowH / 2, {
+      fontSize: rpx(12), color: '#ffffff', fontWeight: 'bold',
+      textAlign: 'center', textBaseline: 'middle'
+    })
 
-      drawCircle(ctx, nx, cy + rpx(6), numR, {
+    // 线索内容
+    drawText(ctx, clue, ax + padX + rpx(30), ry + rowH / 2, {
+      fontSize: rpx(14), color: COLORS.white, fontWeight: 'bold',
+      textBaseline: 'middle', maxWidth: areaW - rpx(130)
+    })
+
+    // 数字选择按钮（1-4）
+    var numAreaX = ax + areaW - rpx(90)
+    var numR = rpx(12)
+    var numGap = rpx(22)
+    for (var n = 1; n <= 4; n++) {
+      var nx = numAreaX + (n - 1) * numGap
+      var selected = this.inputValues[i] === '' + n
+
+      drawCircle(ctx, nx, ry + rowH / 2, numR, {
         fill: selected ? COLORS.wordCardBg : '#4a4a5a',
         stroke: selected ? '#ffffff' : '#666666',
-        lineWidth: rpx(1)
+        lineWidth: rpx(selected ? 2 : 1)
       })
-      drawText(ctx, '' + n, nx, cy + rpx(6), {
-        fontSize: rpx(10), color: COLORS.white, fontWeight: 'bold',
+      drawText(ctx, '' + n, nx, ry + rowH / 2, {
+        fontSize: rpx(13), color: COLORS.white, fontWeight: 'bold',
         textAlign: 'center', textBaseline: 'middle'
       })
 
       this.touchAreas.push({
-        x: nx - numR, y: cy + rpx(6) - numR, width: numR * 2, height: numR * 2,
+        x: nx - numR, y: ry + rowH / 2 - numR, width: numR * 2, height: numR * 2,
         action: 'selectNum', inputIndex: i, value: n
       })
     }
@@ -552,37 +688,58 @@ GameScene.prototype._renderInterceptArea = function (ctx, ax, y, areaW, rd, myTe
   var opponentKey = myTeamKey === 'teamA' ? 'teamB' : 'teamA'
   var rdOpponent = rd[opponentKey]
 
-  drawText(ctx, '对方线索:', ax + rpx(12), y + rpx(32), {
+  drawText(ctx, '拦截对方密码:', ax + rpx(12), y + rpx(28), {
     fontSize: rpx(12), color: COLORS.lightText
   })
 
+  var rowH = rpx(42)
+  var rowGap = rpx(4)
+  var startY = y + rpx(40)
+  var padX = rpx(6)
+
   for (var i = 0; i < 3; i++) {
     var clue = rdOpponent.clues[i] || '...'
-    var cy = y + rpx(50) + i * rpx(24)
+    var ry = startY + i * (rowH + rowGap)
 
-    drawText(ctx, (i + 1) + '. ' + clue, ax + rpx(20), cy, {
-      fontSize: rpx(13), color: COLORS.accent, fontWeight: 'bold',
-      maxWidth: areaW - rpx(110)
+    drawRoundRect(ctx, ax + padX, ry, areaW - padX * 2, rowH, rpx(6), {
+      fill: '#3e2e2e', stroke: '#5a4a4a', lineWidth: rpx(1)
     })
 
-    var numX = ax + areaW - rpx(80)
-    for (var n = 1; n <= 4; n++) {
-      var nx = numX + (n - 1) * rpx(20)
-      var selected = this.inputValues[i] === '' + n
-      var numR = rpx(8)
+    // 编号
+    drawCircle(ctx, ax + padX + rpx(14), ry + rowH / 2, rpx(10), {
+      fill: COLORS.accent, stroke: '#a03030', lineWidth: rpx(1)
+    })
+    drawText(ctx, '' + (i + 1), ax + padX + rpx(14), ry + rowH / 2, {
+      fontSize: rpx(12), color: '#ffffff', fontWeight: 'bold',
+      textAlign: 'center', textBaseline: 'middle'
+    })
 
-      drawCircle(ctx, nx, cy + rpx(6), numR, {
+    // 线索
+    drawText(ctx, clue, ax + padX + rpx(30), ry + rowH / 2, {
+      fontSize: rpx(14), color: COLORS.accent, fontWeight: 'bold',
+      textBaseline: 'middle', maxWidth: areaW - rpx(130)
+    })
+
+    // 数字按钮
+    var numAreaX = ax + areaW - rpx(90)
+    var numR = rpx(12)
+    var numGap = rpx(22)
+    for (var n = 1; n <= 4; n++) {
+      var nx = numAreaX + (n - 1) * numGap
+      var selected = this.inputValues[i] === '' + n
+
+      drawCircle(ctx, nx, ry + rowH / 2, numR, {
         fill: selected ? COLORS.accent : '#4a4a5a',
         stroke: selected ? '#ffffff' : '#666666',
-        lineWidth: rpx(1)
+        lineWidth: rpx(selected ? 2 : 1)
       })
-      drawText(ctx, '' + n, nx, cy + rpx(6), {
-        fontSize: rpx(10), color: COLORS.white, fontWeight: 'bold',
+      drawText(ctx, '' + n, nx, ry + rowH / 2, {
+        fontSize: rpx(13), color: COLORS.white, fontWeight: 'bold',
         textAlign: 'center', textBaseline: 'middle'
       })
 
       this.touchAreas.push({
-        x: nx - numR, y: cy + rpx(6) - numR, width: numR * 2, height: numR * 2,
+        x: nx - numR, y: ry + rowH / 2 - numR, width: numR * 2, height: numR * 2,
         action: 'selectNum', inputIndex: i, value: n
       })
     }
@@ -625,8 +782,9 @@ GameScene.prototype.renderSubmitBar = function (ctx, W) {
   var btnX = (W - btnW) / 2
 
   var canSubmit = this._canSubmit()
+  var btnLabel = this._submitted ? '已提交' : '提交'
 
-  drawButton(ctx, btnX, y, btnW, btnH, '提交', {
+  drawButton(ctx, btnX, y, btnW, btnH, btnLabel, {
     fill: canSubmit ? COLORS.submitBg : '#555555',
     stroke: canSubmit ? '#2a6a4a' : '#444444',
     lineWidth: rpx(1.5),
@@ -639,6 +797,7 @@ GameScene.prototype.renderSubmitBar = function (ctx, W) {
 }
 
 GameScene.prototype._canSubmit = function () {
+  if (this._submitted) return false
   var phase = this.engine.phase
   var isEncryptor = this.engine.isEncryptor(this.myClientId)
   var filled = this.inputValues[0] && this.inputValues[1] && this.inputValues[2]
@@ -649,7 +808,7 @@ GameScene.prototype._canSubmit = function () {
   if (phase === PHASE.DECRYPT) {
     if (isEncryptor) {
       // 加密者在猜测阶段做拦截（第2轮起）
-      return this.round >= 2 && filled
+      return this.engine.round >= 2 && filled
     } else {
       // 非加密者猜己方密码
       return filled
@@ -695,34 +854,60 @@ GameScene.prototype.renderWordCards = function (ctx, W, H) {
 
   var startY = (this._actionAreaBottom || T + rpx(350)) + rpx(58)
 
-  // ---- 左上角小切换按钮 ----
+  // ---- 左上角切换按钮 ----
   var myTeamKey = this.engine.getTeamForPlayer(this.myClientId)
   var btnLabel = showingOpponent ? '对方' : '己方'
   var btnColor = showingOpponent
     ? (myTeamKey === 'teamA' ? '#4a7a8a' : '#c0695a')
     : (myTeamKey === 'teamA' ? '#c0695a' : '#4a7a8a')
-  var btnW = rpx(36)
-  var btnH = rpx(16)
-  var btnX = rpx(10)
-  var btnY = startY - rpx(20)
+  var btnW = rpx(56)
+  var btnH = rpx(22)
+  var btnX = rpx(8)
+  var btnY = startY - rpx(26)
 
-  drawRoundRect(ctx, btnX, btnY, btnW, btnH, rpx(4), {
-    fill: btnColor, stroke: '#ffffff33', lineWidth: rpx(1)
+  drawRoundRect(ctx, btnX, btnY, btnW, btnH, rpx(6), {
+    fill: btnColor, stroke: '#ffffff55', lineWidth: rpx(1.5)
   })
-  drawText(ctx, btnLabel, btnX + btnW / 2, btnY + btnH / 2, {
-    fontSize: rpx(9), color: '#ffffff', fontWeight: 'bold',
+  // 切换图标 ⇄
+  drawText(ctx, '\u21C4', btnX + rpx(10), btnY + btnH / 2, {
+    fontSize: rpx(12), color: '#ffffffcc',
     textAlign: 'center', textBaseline: 'middle'
+  })
+  drawText(ctx, btnLabel, btnX + rpx(10) + rpx(16), btnY + btnH / 2, {
+    fontSize: rpx(12), color: '#ffffff', fontWeight: 'bold',
+    textBaseline: 'middle'
   })
   this.touchAreas.push({
     x: btnX, y: btnY, width: btnW, height: btnH,
     action: 'toggleTeamWords', value: !showingOpponent
   })
 
-  // ---- 4张关键词卡片 ----
+  // ---- 计算每张关键词卡片需要的动态高度 ----
+  var history = team ? team.history : []
   var cardGap = rpx(4)
   var cardW = (W - rpx(16) - cardGap * 3) / 4
-  var cardH = rpx(110)
   var sx = rpx(8)
+
+  // 计算每张卡需要的线索行数
+  var maxClueLines = 0
+  for (var ci = 0; ci < 4; ci++) {
+    var lines = 0
+    for (var hi = 0; hi < history.length; hi++) {
+      var rec = history[hi]
+      for (var cc = 0; cc < rec.code.length; cc++) {
+        if (rec.code[cc] === ci + 1) lines++
+      }
+    }
+    if (lines > maxClueLines) maxClueLines = lines
+  }
+
+  // 动态卡片高度：标签区rpx(44) + 每行线索rpx(14) + 底部间距rpx(4)
+  var baseCardH = rpx(48)
+  var lineH = rpx(14)
+  var cardH = baseCardH + Math.max(maxClueLines, 2) * lineH + rpx(4)
+  // 限制最大高度
+  var maxCardH = rpx(200)
+  if (cardH > maxCardH) cardH = maxCardH
 
   for (var i = 0; i < 4; i++) {
     var cx = sx + i * (cardW + cardGap)
@@ -761,56 +946,85 @@ GameScene.prototype.renderWordCards = function (ctx, W, H) {
       })
     }
 
-    // 历史线索
-    var history = team ? team.history : []
+    // 历史线索（居中显示，动态高度）
     var histY = tagY + tagH + rpx(4)
-    for (var h = 0; h < history.length && h < 3; h++) {
-      var rec = history[h]
-      for (var c = 0; c < rec.code.length; c++) {
-        if (rec.code[c] === i + 1) {
-          if (histY + rpx(11) > startY + cardH) break
-          drawText(ctx, rec.clues[c], cx + rpx(3), histY, {
-            fontSize: rpx(9), color: '#555566', maxWidth: cardW - rpx(6)
+    for (var h = 0; h < history.length; h++) {
+      var hrec = history[h]
+      for (var c = 0; c < hrec.code.length; c++) {
+        if (hrec.code[c] === i + 1) {
+          if (histY + rpx(11) > startY + cardH - rpx(2)) break
+          drawText(ctx, hrec.clues[c], cx + cardW / 2, histY, {
+            fontSize: rpx(10), color: '#555566',
+            textAlign: 'center', textBaseline: 'top',
+            maxWidth: cardW - rpx(6)
           })
-          histY += rpx(13)
+          histY += lineH
         }
       }
     }
   }
 
-  // 上轮记录区
+  // 上轮记录区（使用和密电记录相同的表格格式）
   var recY = startY + cardH + rpx(6)
-  var recH = rpx(70)
-  if (recY + recH < H) {
-    drawRoundRect(ctx, rpx(8), recY, W - rpx(16), recH, rpx(8), {
-      fill: '#3a3a4a', stroke: '#4a4a5a', lineWidth: rpx(1)
-    })
+  var teamAHist = this.engine.teamA.history
+  var teamBHist = this.engine.teamB.history
+  var lastHistoryA = teamAHist.length > 0 ? teamAHist[teamAHist.length - 1] : null
+  var lastHistoryB = teamBHist.length > 0 ? teamBHist[teamBHist.length - 1] : null
 
-    var lastHistory = myTeam.history.length > 0 ? myTeam.history[myTeam.history.length - 1] : null
-    if (lastHistory) {
-      drawText(ctx, '#' + lastHistory.round + ' 密码:' + lastHistory.code.join('-'), rpx(18), recY + rpx(10), {
-        fontSize: rpx(11), color: COLORS.gold, fontWeight: 'bold',
-        maxWidth: W - rpx(40)
+  if (lastHistoryA || lastHistoryB) {
+    var lastRound = lastHistoryA ? lastHistoryA.round : (lastHistoryB ? lastHistoryB.round : 0)
+    var lastHasIntercept = lastRound >= 2
+    var lastDataRowH = rpx(18)
+    var lastTableH = rpx(16) + 3 * lastDataRowH + rpx(2)
+    var lastTotalH = rpx(20) + rpx(16) + lastTableH  // 标题 + 队名行 + 表格
+    var lastHalfW = (W - rpx(22) - rpx(6)) / 2
+    var lastLeftX = rpx(11)
+    var lastRightX = lastLeftX + lastHalfW + rpx(6)
+
+    if (recY + lastTotalH < H) {
+      // 轮次标题
+      drawRoundRect(ctx, rpx(8), recY, W - rpx(16), rpx(18), rpx(4), { fill: '#4a4a5a' })
+      drawText(ctx, '上轮 #' + lastRound, W / 2, recY + rpx(9), {
+        fontSize: rpx(10), color: COLORS.gold, fontWeight: 'bold',
+        textAlign: 'center', textBaseline: 'middle'
       })
+      recY += rpx(20)
 
-      for (var li = 0; li < lastHistory.clues.length; li++) {
-        drawText(ctx, lastHistory.clues[li], rpx(18), recY + rpx(24) + li * rpx(13), {
-          fontSize: rpx(10), color: COLORS.lightText, maxWidth: W - rpx(80)
-        })
-        drawText(ctx, '' + lastHistory.code[li], W - rpx(30), recY + rpx(24) + li * rpx(13), {
-          fontSize: rpx(10), color: COLORS.white, fontWeight: 'bold', textAlign: 'center'
-        })
-      }
-    } else {
-      drawText(ctx, '暂无历史记录', W / 2, recY + recH / 2, {
-        fontSize: rpx(12), color: COLORS.lightText, textAlign: 'center', textBaseline: 'middle'
+      // 队名
+      drawText(ctx, '红队', lastLeftX + lastHalfW / 2, recY + rpx(6), {
+        fontSize: rpx(10), color: COLORS.teamABg, fontWeight: 'bold',
+        textAlign: 'center', textBaseline: 'middle'
+      })
+      drawText(ctx, '蓝队', lastRightX + lastHalfW / 2, recY + rpx(6), {
+        fontSize: rpx(10), color: COLORS.teamBBg, fontWeight: 'bold',
+        textAlign: 'center', textBaseline: 'middle'
+      })
+      recY += rpx(16)
+
+      // 双栏表格
+      this._drawHistTable(ctx, lastLeftX, recY, lastHalfW, lastTableH, lastHistoryA, lastHasIntercept)
+      this._drawHistTable(ctx, lastRightX, recY, lastHalfW, lastTableH, lastHistoryB, lastHasIntercept)
+
+      // 点击跳转到完整密电记录
+      this.touchAreas.push({
+        x: rpx(8), y: recY - rpx(36), width: W - rpx(16), height: lastTotalH,
+        action: 'togglePage'
       })
     }
-
-    this.touchAreas.push({
-      x: rpx(8), y: recY, width: W - rpx(16), height: recH,
-      action: 'togglePage'
-    })
+  } else {
+    var noRecH = rpx(30)
+    if (recY + noRecH < H) {
+      drawRoundRect(ctx, rpx(8), recY, W - rpx(16), noRecH, rpx(8), {
+        fill: '#3a3a4a', stroke: '#4a4a5a', lineWidth: rpx(1)
+      })
+      drawText(ctx, '暂无历史记录', W / 2, recY + noRecH / 2, {
+        fontSize: rpx(12), color: COLORS.lightText, textAlign: 'center', textBaseline: 'middle'
+      })
+      this.touchAreas.push({
+        x: rpx(8), y: recY, width: W - rpx(16), height: noRecH,
+        action: 'togglePage'
+      })
+    }
   }
 }
 
@@ -822,7 +1036,7 @@ GameScene.prototype.renderHistoryPage = function (ctx, W, H) {
   var teamB = this.engine.teamB
   if (!teamA || !teamB) return
 
-  var startY = T + rpx(144)
+  var startY = T + rpx(160)
   var panelH = H - startY - rpx(10)
   drawRoundRect(ctx, rpx(6), startY, W - rpx(12), panelH, rpx(10), {
     fill: '#3a3a4a', stroke: '#4a4a5a', lineWidth: rpx(1)
@@ -833,10 +1047,13 @@ GameScene.prototype.renderHistoryPage = function (ctx, W, H) {
     textAlign: 'center', textBaseline: 'middle'
   })
 
-  var rowY = startY + rpx(28)
-  var leftX = rpx(14)
+  var rowY = startY + rpx(30)
+  var padX = rpx(10)
   var maxRounds = Math.max(teamA.history.length, teamB.history.length)
-  var halfW = (W - rpx(24)) / 2
+  // 每个记录框占屏幕一半宽度
+  var halfW = (W - rpx(12) - padX * 2 - rpx(6)) / 2
+  var leftX = rpx(6) + padX
+  var rightX = leftX + halfW + rpx(6)
 
   for (var r = 0; r < maxRounds; r++) {
     if (rowY > H - rpx(20)) break
@@ -844,236 +1061,215 @@ GameScene.prototype.renderHistoryPage = function (ctx, W, H) {
     var recA = teamA.history[r]
     var recB = teamB.history[r]
     var roundNum = recA ? recA.round : (recB ? recB.round : r + 1)
+    var hasIntercept = roundNum >= 2
 
     // 轮次标题栏
-    drawRoundRect(ctx, leftX, rowY, W - rpx(28), rpx(16), rpx(3), { fill: '#4a4a5a' })
-    drawText(ctx, '第' + roundNum + '轮', W / 2, rowY + rpx(8), {
-      fontSize: rpx(10), color: COLORS.gold, fontWeight: 'bold',
+    drawRoundRect(ctx, leftX, rowY, halfW * 2 + rpx(6), rpx(18), rpx(4), { fill: '#4a4a5a' })
+    drawText(ctx, '第' + roundNum + '轮', leftX + halfW + rpx(3), rowY + rpx(9), {
+      fontSize: rpx(11), color: COLORS.gold, fontWeight: 'bold',
       textAlign: 'center', textBaseline: 'middle'
     })
-    rowY += rpx(20)
+    rowY += rpx(22)
 
-    // 双栏表头
-    var colAX = leftX
-    var colBX = leftX + halfW + rpx(4)
-
-    drawText(ctx, '红队', colAX + halfW / 2, rowY, {
-      fontSize: rpx(10), color: COLORS.teamABg, fontWeight: 'bold',
+    // 双栏队名
+    drawText(ctx, '红队', leftX + halfW / 2, rowY + rpx(6), {
+      fontSize: rpx(11), color: COLORS.teamABg, fontWeight: 'bold',
       textAlign: 'center', textBaseline: 'middle'
     })
-    drawText(ctx, '蓝队', colBX + halfW / 2, rowY, {
-      fontSize: rpx(10), color: COLORS.teamBBg, fontWeight: 'bold',
+    drawText(ctx, '蓝队', rightX + halfW / 2, rowY + rpx(6), {
+      fontSize: rpx(11), color: COLORS.teamBBg, fontWeight: 'bold',
       textAlign: 'center', textBaseline: 'middle'
     })
-    rowY += rpx(14)
+    rowY += rpx(16)
 
-    // 密码
-    this._drawHistCol(ctx, colAX, rowY, halfW, recA, myTeamKey === 'teamA')
-    this._drawHistCol(ctx, colBX, rowY, halfW, recB, myTeamKey === 'teamB')
+    // 计算表格高度：表头 + 3行(A/B/C)
+    var dataRowH = rpx(18)
+    var tableH = rpx(16) + 3 * dataRowH + rpx(2)
 
-    // 每条记录占的高度：线索3行 + 猜测1行 + 拦截1行 + 间距
-    rowY += rpx(76)
+    // 红队记录表（touchable=true 允许点击线索）
+    this._drawHistTable(ctx, leftX, rowY, halfW, tableH, recA, hasIntercept, true)
+    // 蓝队记录表
+    this._drawHistTable(ctx, rightX, rowY, halfW, tableH, recB, hasIntercept, true)
+
+    rowY += tableH + rpx(6)
   }
 }
 
-GameScene.prototype._drawHistCol = function (ctx, x, y, w, rec, isMy) {
+/**
+ * 绘制单个队伍的历史记录表格
+ * 表头：加密者名 | 答案 | 猜测(✓/✗) | 拦截(✓/✗)
+ * 行 A/B/C：线索文字 | 答案数字 | 猜测数字 | 拦截数字
+ * 线索文字自适应字体（5个字以内rpx(9)，超出缩小）
+ */
+GameScene.prototype._drawHistTable = function (ctx, x, y, w, h, rec, hasIntercept, touchable) {
+  // 框背景
+  drawRoundRect(ctx, x, y, w, h, rpx(6), {
+    fill: '#2e3e4e', stroke: '#4a5a6a', lineWidth: rpx(1)
+  })
+
   if (!rec) {
-    drawText(ctx, '-', x + w / 2, y + rpx(20), {
-      fontSize: rpx(10), color: '#666677', textAlign: 'center', textBaseline: 'middle'
+    drawText(ctx, '-', x + w / 2, y + h / 2, {
+      fontSize: rpx(12), color: '#666677', textAlign: 'center', textBaseline: 'middle'
     })
     return
   }
 
-  var ly = y
+  var padL = rpx(3)
+  var padR = rpx(3)
+  var innerW = w - padL - padR
 
-  // 密码
-  drawText(ctx, '密码: ' + rec.code.join('-'), x + rpx(4), ly, {
-    fontSize: rpx(9), color: COLORS.gold, fontWeight: 'bold', maxWidth: w - rpx(8)
-  })
-  ly += rpx(12)
+  // 列宽：线索列(较宽) | 答案 | 猜测 | 拦截
+  var numDataCols = hasIntercept ? 3 : 2
+  var clueColW = innerW * 0.46
+  var dataColW = (innerW - clueColW) / numDataCols
 
-  // 线索
-  for (var c = 0; c < rec.clues.length; c++) {
-    var clueText = rec.code[c] + '.' + rec.clues[c]
-    drawText(ctx, clueText, x + rpx(4), ly, {
-      fontSize: rpx(9), color: COLORS.lightText, maxWidth: w - rpx(8)
-    })
-    ly += rpx(11)
-  }
+  var colXs = [x + padL]  // 线索列
+  colXs.push(colXs[0] + clueColW)  // 答案列
+  colXs.push(colXs[1] + dataColW)  // 猜测列
+  if (hasIntercept) colXs.push(colXs[2] + dataColW)  // 拦截列
 
-  // 猜测
-  var guessStr = rec.teamGuess ? rec.teamGuess.join('-') : '无'
-  var guessColor = rec.correct ? COLORS.greenOk : COLORS.redBad
-  drawText(ctx, '猜: ' + guessStr + (rec.correct ? ' \u2713' : ' \u2717'), x + rpx(4), ly, {
-    fontSize: rpx(9), color: guessColor, fontWeight: 'bold', maxWidth: w - rpx(8)
-  })
-  ly += rpx(11)
+  var headerH = rpx(16)
+  var dataRowH = rpx(18)
 
-  // 拦截
-  if (rec.interceptGuess) {
-    var intStr = rec.interceptGuess.join('-')
-    var intColor = rec.interceptSuccess ? COLORS.greenOk : COLORS.redBad
-    drawText(ctx, '截: ' + intStr + (rec.interceptSuccess ? ' \u2713' : ' \u2717'), x + rpx(4), ly, {
-      fontSize: rpx(9), color: intColor, fontWeight: 'bold', maxWidth: w - rpx(8)
-    })
-  }
-}
+  // ---- 表头行 ----
+  var headY = y + rpx(1)
 
-// ========== 选词阶段遮罩 ==========
-
-GameScene.prototype.renderWordSelectOverlay = function (ctx, W, H) {
-  var wordPoolModule = require('../game/word-pool')
-
-  // 遮罩
+  // 表头背景
   ctx.save()
-  ctx.fillStyle = 'rgba(0,0,0,0.75)'
-  ctx.fillRect(0, 0, W, H)
+  ctx.fillStyle = '#3a4a5a'
+  ctx.beginPath()
+  ctx.moveTo(x + rpx(6), headY)
+  ctx.lineTo(x + w - rpx(6), headY)
+  ctx.quadraticCurveTo(x + w, headY, x + w, headY + rpx(6))
+  ctx.lineTo(x + w, headY + headerH)
+  ctx.lineTo(x, headY + headerH)
+  ctx.lineTo(x, headY + rpx(6))
+  ctx.quadraticCurveTo(x, headY, x + rpx(6), headY)
+  ctx.fill()
   ctx.restore()
 
-  var myTeamKey = this.engine.getTeamForPlayer(this.myClientId)
-  var myTeam = this.engine.getMyTeam(this.myClientId)
-  if (!myTeam || !myTeamKey) return
+  // 加密者名字（在线索列位置显示）
+  var encName = rec.encryptorName || ''
+  if (encName) {
+    drawText(ctx, '密:' + encName, colXs[0] + clueColW / 2, headY + headerH / 2, {
+      fontSize: rpx(8), color: '#aabbcc',
+      textAlign: 'center', textBaseline: 'middle',
+      maxWidth: clueColW - rpx(4)
+    })
+  }
 
-  var ws = this.engine.wordSelect
-  var rerolled = ws.rerolled[myTeamKey]
-  var confirmed = ws.confirmed[myTeamKey]
+  // 猜测总结果标记
+  var guessOkAll = rec.correct
+  var guessMark = guessOkAll ? '\u2713' : '\u2717'
+  var guessMarkColor = guessOkAll ? COLORS.greenOk : COLORS.redBad
 
-  // 标题
-  var titleY = rpx(80)
-  var teamColor = myTeamKey === 'teamA' ? COLORS.teamABg : COLORS.teamBBg
-  drawText(ctx, myTeam.name + ' — 关键词', W / 2, titleY, {
-    fontSize: rpx(20), color: COLORS.gold, fontWeight: 'bold',
+  drawText(ctx, '答案', colXs[1] + dataColW / 2, headY + headerH / 2, {
+    fontSize: rpx(8), color: COLORS.gold, fontWeight: 'bold',
+    textAlign: 'center', textBaseline: 'middle'
+  })
+  drawText(ctx, '猜' + guessMark, colXs[2] + dataColW / 2, headY + headerH / 2, {
+    fontSize: rpx(8), color: guessMarkColor, fontWeight: 'bold',
     textAlign: 'center', textBaseline: 'middle'
   })
 
-  // 4张词卡 (2×2)
-  var cardW = rpx(140)
-  var cardH = rpx(90)
-  var gapX = rpx(12)
-  var gapY = rpx(12)
-  var gridW = cardW * 2 + gapX
-  var gridStartX = (W - gridW) / 2
-  var gridStartY = titleY + rpx(30)
+  if (hasIntercept) {
+    var intOkAll = rec.interceptSuccess
+    var intMark = intOkAll ? '\u2713' : '\u2717'
+    var intMarkColor = intOkAll ? COLORS.greenOk : COLORS.redBad
+    if (rec.interceptGuess) {
+      drawText(ctx, '截' + intMark, colXs[3] + dataColW / 2, headY + headerH / 2, {
+        fontSize: rpx(8), color: intMarkColor, fontWeight: 'bold',
+        textAlign: 'center', textBaseline: 'middle'
+      })
+    } else {
+      drawText(ctx, '截', colXs[3] + dataColW / 2, headY + headerH / 2, {
+        fontSize: rpx(8), color: '#8899aa', fontWeight: 'bold',
+        textAlign: 'center', textBaseline: 'middle'
+      })
+    }
+  }
 
-  for (var i = 0; i < 4; i++) {
-    var col = i % 2
-    var row = Math.floor(i / 2)
-    var cx = gridStartX + col * (cardW + gapX)
-    var cy = gridStartY + row * (cardH + gapY)
+  // ---- 数据行 A/B/C ----
+  var rowLabels = ['A', 'B', 'C']
+  for (var ri = 0; ri < 3; ri++) {
+    var ry = headY + headerH + ri * dataRowH + dataRowH / 2
+    var codeNum = rec.code[ri]
+    var clue = rec.clues[ri] || '...'
 
-    // 卡片背景
-    drawRoundRect(ctx, cx, cy, cardW, cardH, rpx(10), {
-      fill: teamColor, stroke: rerolled[i] ? '#ffffff44' : '#ffffff88', lineWidth: rpx(2)
+    // 线索列：自适应字体（5个字以内rpx(9)，更多缩小）
+    var baseFontSize = rpx(9)
+    var clueFontSize = baseFontSize
+    if (clue.length > 5) {
+      clueFontSize = Math.max(rpx(6), baseFontSize * 5 / clue.length)
+    }
+    drawText(ctx, clue, colXs[0] + rpx(2), ry, {
+      fontSize: clueFontSize, color: '#ccddee',
+      textBaseline: 'middle', maxWidth: clueColW - rpx(6)
     })
 
-    // 编号
-    drawCircle(ctx, cx + rpx(16), cy + rpx(16), rpx(11), { fill: '#ffffff33' })
-    drawText(ctx, '' + (i + 1), cx + rpx(16), cy + rpx(16), {
-      fontSize: rpx(13), color: '#ffffff', fontWeight: 'bold',
+    // 答案列
+    drawText(ctx, '' + codeNum, colXs[1] + dataColW / 2, ry, {
+      fontSize: rpx(11), color: COLORS.gold, fontWeight: 'bold',
       textAlign: 'center', textBaseline: 'middle'
     })
 
-    // 关键词（动画中显示随机词）
-    var displayWord = myTeam.words[i]
-    if (this._wordSelectShuffling) {
-      displayWord = wordPoolModule.WORD_POOL[Math.floor(Math.random() * wordPoolModule.WORD_POOL.length)]
-    }
-    drawText(ctx, displayWord, cx + cardW / 2, cy + rpx(38), {
-      fontSize: rpx(18), color: '#ffffff', fontWeight: 'bold',
-      textAlign: 'center', textBaseline: 'middle', maxWidth: cardW - rpx(16)
+    // 猜测列
+    var gNum = rec.teamGuess ? rec.teamGuess[ri] : '?'
+    var gOk = rec.teamGuess && rec.teamGuess[ri] === codeNum
+    drawText(ctx, '' + gNum, colXs[2] + dataColW / 2, ry, {
+      fontSize: rpx(11), color: gOk ? COLORS.greenOk : COLORS.redBad, fontWeight: 'bold',
+      textAlign: 'center', textBaseline: 'middle'
     })
 
-    // 换一个按钮
-    var btnW = rpx(56)
-    var btnH = rpx(22)
-    var btnX = cx + (cardW - btnW) / 2
-    var btnY = cy + cardH - rpx(28)
+    // 拦截列
+    if (hasIntercept) {
+      if (rec.interceptGuess) {
+        var iNum = rec.interceptGuess[ri]
+        var iOk = rec.interceptGuess[ri] === codeNum
+        drawText(ctx, '' + iNum, colXs[3] + dataColW / 2, ry, {
+          fontSize: rpx(11), color: iOk ? COLORS.greenOk : COLORS.redBad, fontWeight: 'bold',
+          textAlign: 'center', textBaseline: 'middle'
+        })
+      } else {
+        drawText(ctx, '-', colXs[3] + dataColW / 2, ry, {
+          fontSize: rpx(10), color: '#666677',
+          textAlign: 'center', textBaseline: 'middle'
+        })
+      }
+    }
 
-    if (rerolled[i]) {
-      drawRoundRect(ctx, btnX, btnY, btnW, btnH, rpx(5), {
-        fill: '#555555', stroke: '#44444488', lineWidth: rpx(1)
-      })
-      drawText(ctx, '已换', btnX + btnW / 2, btnY + btnH / 2, {
-        fontSize: rpx(10), color: '#888888',
-        textAlign: 'center', textBaseline: 'middle'
-      })
-    } else if (!confirmed && !this._wordSelectShuffling) {
-      drawRoundRect(ctx, btnX, btnY, btnW, btnH, rpx(5), {
-        fill: '#e67e22', stroke: '#d35400', lineWidth: rpx(1)
-      })
-      drawText(ctx, '换一个', btnX + btnW / 2, btnY + btnH / 2, {
-        fontSize: rpx(10), color: '#ffffff', fontWeight: 'bold',
-        textAlign: 'center', textBaseline: 'middle'
-      })
+    // 可点击的线索区域（弹出鲜花/拖鞋选项）
+    if (touchable) {
       this.touchAreas.push({
-        x: btnX, y: btnY, width: btnW, height: btnH,
-        action: 'rerollWord', wordIndex: i
+        x: colXs[0], y: ry - dataRowH / 2, width: clueColW, height: dataRowH,
+        action: 'tapClue', clueIndex: ri, rec: rec
       })
     }
-  }
 
-  // 底部区域
-  var bottomY = gridStartY + 2 * (cardH + gapY) + rpx(16)
-
-  // 确认按钮 + 倒计时
-  var confirmW = rpx(130)
-  var confirmH = rpx(40)
-  var confirmX = (W - confirmW) / 2 - rpx(24)
-  var confirmY = bottomY
-
-  if (confirmed) {
-    drawButton(ctx, confirmX, confirmY, confirmW, confirmH, '已确认 \u2713', {
-      fill: '#555555', stroke: '#444444', lineWidth: rpx(1.5),
-      fontSize: rpx(16), fontColor: '#888888', fontWeight: 'bold', radius: rpx(10)
-    })
-  } else if (!this._wordSelectShuffling) {
-    drawButton(ctx, confirmX, confirmY, confirmW, confirmH, '就他们了', {
-      fill: COLORS.submitBg, stroke: '#2a6a4a', lineWidth: rpx(2),
-      fontSize: rpx(16), fontColor: COLORS.white, fontWeight: 'bold', radius: rpx(10)
-    })
-    this.touchAreas.push({
-      x: confirmX, y: confirmY, width: confirmW, height: confirmH,
-      action: 'confirmWords'
-    })
-  }
-
-  // 倒计时（按钮右侧）
-  var timerX = confirmX + confirmW + rpx(16)
-  var timerCy = confirmY + confirmH / 2
-  var timerColor = this.engine.timeLeft <= 3 ? COLORS.accent : COLORS.gold
-  drawCircle(ctx, timerX + rpx(16), timerCy, rpx(18), {
-    fill: '#3a3a4a', stroke: timerColor, lineWidth: rpx(2)
-  })
-  drawText(ctx, '' + this.engine.timeLeft, timerX + rpx(16), timerCy, {
-    fontSize: rpx(16), color: timerColor, fontWeight: 'bold',
-    textAlign: 'center', textBaseline: 'middle'
-  })
-
-  // 提示
-  drawText(ctx, '每个词只能换一次', W / 2, confirmY + confirmH + rpx(16), {
-    fontSize: rpx(11), color: COLORS.lightText,
-    textAlign: 'center', textBaseline: 'middle'
-  })
-}
-
-/**
- * 选词阶段开场动画：快速滚动600ms
- */
-GameScene.prototype._startWordSelectAnimation = function () {
-  var self = this
-  self._wordSelectShuffling = true
-  var startTime = Date.now()
-
-  function frame() {
-    if (self.engine.phase !== PHASE.WORD_SELECT || Date.now() - startTime >= 600) {
-      self._wordSelectShuffling = false
-      self.render()
-      return
+    // 行间分隔线
+    if (ri < 2) {
+      ctx.save()
+      ctx.strokeStyle = '#3a4a5a'
+      ctx.lineWidth = rpx(0.5)
+      ctx.beginPath()
+      ctx.moveTo(x + padL, ry + dataRowH / 2)
+      ctx.lineTo(x + w - padR, ry + dataRowH / 2)
+      ctx.stroke()
+      ctx.restore()
     }
-    self.render()
-    requestAnimationFrame(frame)
   }
-  requestAnimationFrame(frame)
+
+  // 竖分隔线
+  ctx.save()
+  ctx.strokeStyle = '#3a4a5a'
+  ctx.lineWidth = rpx(0.5)
+  for (var vi = 1; vi <= numDataCols; vi++) {
+    ctx.beginPath()
+    ctx.moveTo(colXs[vi], headY + headerH)
+    ctx.lineTo(colXs[vi], headY + headerH + 3 * dataRowH)
+    ctx.stroke()
+  }
+  ctx.restore()
 }
 
 // ========== 游戏结束 ==========
@@ -1122,17 +1318,25 @@ GameScene.prototype.renderGameOver = function (ctx, W, H) {
     fontSize: rpx(13), color: '#ddeeff', textAlign: 'center', textBaseline: 'middle'
   })
 
-  // 返回按钮
+  // 返回房间（复盘）
   var btnW = rpx(100)
   var btnH = rpx(36)
   var btnX = px + (panelW - btnW) / 2
   var btnY = py + rpx(150)
 
-  drawButton(ctx, btnX, btnY, btnW, btnH, '返回房间', {
+  drawButton(ctx, btnX, btnY, btnW, btnH, '查看复盘', {
     fill: COLORS.submitBg, stroke: '#2a6a4a', lineWidth: rpx(1.5),
     fontSize: rpx(14), fontColor: COLORS.white, fontWeight: 'bold', radius: rpx(8)
   })
-  this.touchAreas.push({ x: btnX, y: btnY, width: btnW, height: btnH, action: 'back' })
+  this.touchAreas.push({ x: btnX, y: btnY, width: btnW, height: btnH, action: 'review' })
+
+  // 退出游戏
+  var exitBtnY = btnY + btnH + rpx(8)
+  drawButton(ctx, btnX, exitBtnY, btnW, rpx(28), '退出游戏', {
+    fill: '#555555', stroke: '#444444', lineWidth: rpx(1),
+    fontSize: rpx(11), fontColor: '#cccccc', fontWeight: 'bold', radius: rpx(6)
+  })
+  this.touchAreas.push({ x: btnX, y: exitBtnY, width: btnW, height: rpx(28), action: 'exitGame' })
 }
 
 // ========== Toast ==========
@@ -1194,19 +1398,67 @@ GameScene.prototype.onAction = function (area) {
 
   switch (area.action) {
     case 'back':
-      this.engine.destroy()
-      // 清除云端游戏状态，防止返回房间后又被拉回游戏
-      if (this.roomId) {
-        var roomRegistry = require('../network/room-registry')
-        roomRegistry.updateRoom(this.roomId, {
+      // 软退出：保存活跃房间信息，回主界面，不销毁游戏
+      var gt = this.sceneParams.gameType || 'decrypto'
+      try {
+        wx.setStorageSync('activeRoom_' + gt, {
+          roomId: this.roomId || this.sceneParams.roomId || '',
+          gameType: gt,
+          gameStarted: true
+        })
+      } catch (e) {}
+      this._cleanup()
+      var HomeScene = require('./home')
+      this.sceneManager.switchTo(HomeScene)
+      break
+
+    case 'exitGame':
+      // 真正退出：destroy引擎 + 清云端 + 清本地存储
+      var exitGt = this.sceneParams.gameType || 'decrypto'
+      if (this.engine) this.engine.destroy()
+      if (this.roomId || this.sceneParams.roomId) {
+        var exitRoomRegistry = require('../network/room-registry')
+        exitRoomRegistry.updateRoom(this.roomId || this.sceneParams.roomId, {
           gameStarted: false,
           gameState: null,
           pendingAction: null
         })
       }
-      if (this.sceneManager && this.sceneManager.canGoBack()) {
-        this.sceneManager.popScene()
+      try { wx.removeStorageSync('activeRoom_' + exitGt) } catch (e) {}
+      this._cleanup()
+      var HomeScene2 = require('./home')
+      this.sceneManager.switchTo(HomeScene2)
+      break
+
+    case 'refresh':
+      // 刷新：重新同步游戏状态
+      var refreshRoomId = this.roomId || this.sceneParams.roomId || ''
+      if (self.isHost) {
+        self._pushStateToCloud()
+        self.showToast('已同步')
+        self.render()
+      } else if (refreshRoomId) {
+        self.showToast('刷新中...')
+        var refreshRegistry = require('../network/room-registry')
+        refreshRegistry.findRoom(refreshRoomId)
+          .then(function (room) {
+            if (room && room.gameState) {
+              self.engine.importState(room.gameState)
+              self.render()
+              self.showToast('已刷新')
+            } else {
+              self.showToast('未找到游戏状态')
+            }
+          })
+          .catch(function () { self.showToast('刷新失败') })
       }
+      break
+
+    case 'review':
+      // 关闭游戏结束遮罩，进入复盘模式
+      this._reviewMode = true
+      this.showingPage = 1  // 默认打开密电记录页
+      this.render()
       break
 
     case 'inputFocus':
@@ -1219,11 +1471,10 @@ GameScene.prototype.onAction = function (area) {
       // 先渲染UI（高亮选中行），再延迟弹键盘
       this.render()
       var self2 = this
-      var currentVal = this.inputValues[focusIdx] || ''
       setTimeout(function () {
         self2._isJumpingInput = false
         wx.showKeyboard({
-          defaultValue: currentVal,
+          defaultValue: '',
           maxLength: 20,
           multiple: false,
           confirmHold: true,
@@ -1251,30 +1502,198 @@ GameScene.prototype.onAction = function (area) {
       this.render()
       break
 
-    case 'rerollWord':
-      var rwTeamKey = this.engine.getTeamForPlayer(this.myClientId)
-      if (this.isHost) {
-        this.engine.rerollWord(rwTeamKey, area.wordIndex)
-      } else if (this.roomId) {
-        var rwRegistry = require('../network/room-registry')
-        rwRegistry.updateRoom(this.roomId, {
-          pendingAction: { type: 'rerollWord', teamKey: rwTeamKey, wordIndex: area.wordIndex, ts: Date.now() }
-        })
-      }
+    case 'tapClue':
+      // 点击线索 → 弹出鲜花/拖鞋选项
+      this._showReactionPopup(area)
       break
 
-    case 'confirmWords':
-      var cwTeamKey = this.engine.getTeamForPlayer(this.myClientId)
-      if (this.isHost) {
-        this.engine.confirmWords(cwTeamKey)
-      } else if (this.roomId) {
-        var cwRegistry = require('../network/room-registry')
-        cwRegistry.updateRoom(this.roomId, {
-          pendingAction: { type: 'confirmWords', teamKey: cwTeamKey, ts: Date.now() }
-        })
-      }
+    case 'sendFlower':
+      this._hideReactionPopup()
+      this._sendReaction('flower', area.clueText)
+      break
+
+    case 'sendShoe':
+      this._hideReactionPopup()
+      this._sendReaction('shoe', area.clueText)
+      break
+
+    case 'closeReaction':
+      this._hideReactionPopup()
       break
   }
+}
+
+// ========== 鲜花/拖鞋互动 ==========
+
+GameScene.prototype._showReactionPopup = function (area) {
+  var clue = area.rec ? area.rec.clues[area.clueIndex] : ''
+  this._reactionPopup = {
+    visible: true,
+    x: area.x || screenWidth / 2,
+    y: area.y || screenHeight / 2,
+    clueText: clue
+  }
+  this.render()
+}
+
+GameScene.prototype._hideReactionPopup = function () {
+  this._reactionPopup = null
+  this.render()
+}
+
+GameScene.prototype._renderReactionPopup = function (ctx, W, H) {
+  if (!this._reactionPopup || !this._reactionPopup.visible) return
+
+  // 半透明遮罩
+  ctx.save()
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'
+  ctx.fillRect(0, 0, W, H)
+  ctx.restore()
+
+  var popW = rpx(160)
+  var popH = rpx(60)
+  var px = (W - popW) / 2
+  var py = H / 2 - popH / 2
+
+  drawRoundRect(ctx, px, py, popW, popH, rpx(12), {
+    fill: '#2a2a3a', stroke: '#5a6a7a', lineWidth: rpx(1.5),
+    shadow: { color: 'rgba(0,0,0,0.4)', blur: rpx(12), offsetY: rpx(4) }
+  })
+
+  // 线索文字
+  drawText(ctx, '"' + (this._reactionPopup.clueText || '') + '"', px + popW / 2, py + rpx(14), {
+    fontSize: rpx(10), color: '#aabbcc',
+    textAlign: 'center', textBaseline: 'middle',
+    maxWidth: popW - rpx(16)
+  })
+
+  // 鲜花按钮
+  var btnW = rpx(56)
+  var btnH = rpx(28)
+  var btnY = py + rpx(28)
+  var flowerX = px + popW / 2 - btnW - rpx(8)
+  var shoeX = px + popW / 2 + rpx(8)
+
+  drawRoundRect(ctx, flowerX, btnY, btnW, btnH, rpx(8), {
+    fill: '#3a5a3a', stroke: '#4a7a4a', lineWidth: rpx(1)
+  })
+  ctx.save()
+  ctx.font = rpx(16) + 'px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('\uD83C\uDF39', flowerX + rpx(14), btnY + btnH / 2)
+  ctx.restore()
+  drawText(ctx, '鲜花', flowerX + rpx(36), btnY + btnH / 2, {
+    fontSize: rpx(10), color: '#aaffaa', fontWeight: 'bold',
+    textBaseline: 'middle'
+  })
+  this.touchAreas.push({
+    x: flowerX, y: btnY, width: btnW, height: btnH,
+    action: 'sendFlower', clueText: this._reactionPopup.clueText
+  })
+
+  // 拖鞋按钮
+  drawRoundRect(ctx, shoeX, btnY, btnW, btnH, rpx(8), {
+    fill: '#5a3a3a', stroke: '#7a4a4a', lineWidth: rpx(1)
+  })
+  ctx.save()
+  ctx.font = rpx(16) + 'px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('\uD83E\uDE74', shoeX + rpx(14), btnY + btnH / 2)
+  ctx.restore()
+  drawText(ctx, '拖鞋', shoeX + rpx(36), btnY + btnH / 2, {
+    fontSize: rpx(10), color: '#ffaaaa', fontWeight: 'bold',
+    textBaseline: 'middle'
+  })
+  this.touchAreas.push({
+    x: shoeX, y: btnY, width: btnW, height: btnH,
+    action: 'sendShoe', clueText: this._reactionPopup.clueText
+  })
+
+  // 点其他地方关闭
+  this.touchAreas.push({
+    x: 0, y: 0, width: W, height: H,
+    action: 'closeReaction'
+  })
+}
+
+/**
+ * 发送鲜花/拖鞋反应（通过云端同步到其他玩家）
+ */
+GameScene.prototype._sendReaction = function (type, clueText) {
+  var emoji = type === 'flower' ? '\uD83C\uDF39' : '\uD83E\uDE74'
+  this.showToast('已发送 ' + emoji)
+
+  // 播放本地特效
+  this._playReactionEffect(type)
+
+  // 通过云端通知其他玩家
+  var roomId = this.roomId || this.sceneParams.roomId || ''
+  if (roomId) {
+    var roomRegistry = require('../network/room-registry')
+    roomRegistry.updateRoom(roomId, {
+      reaction: {
+        type: type,
+        from: this.myClientId,
+        clue: clueText,
+        ts: Date.now()
+      }
+    })
+  }
+}
+
+/**
+ * 播放鲜花/拖鞋特效
+ */
+GameScene.prototype._playReactionEffect = function (type) {
+  var self = this
+  var emoji = type === 'flower' ? '\uD83C\uDF39' : '\uD83E\uDE74'
+  var particles = []
+  var W = screenWidth
+  var H = screenHeight
+
+  // 生成粒子
+  for (var i = 0; i < 8; i++) {
+    particles.push({
+      x: W / 2 + (Math.random() - 0.5) * rpx(200),
+      y: H / 2 + (Math.random() - 0.5) * rpx(100),
+      vx: (Math.random() - 0.5) * rpx(3),
+      vy: -rpx(2) - Math.random() * rpx(3),
+      size: rpx(20) + Math.random() * rpx(16),
+      alpha: 1,
+      rotation: Math.random() * 360
+    })
+  }
+
+  var frames = 0
+  var maxFrames = 40
+  var effectTimer = setInterval(function () {
+    frames++
+    if (frames > maxFrames) {
+      clearInterval(effectTimer)
+      self.render()
+      return
+    }
+
+    // 在当前画面上叠加粒子
+    var ctx = self.ctx
+    for (var j = 0; j < particles.length; j++) {
+      var p = particles[j]
+      p.x += p.vx
+      p.y += p.vy
+      p.vy += rpx(0.15) // gravity
+      p.alpha = Math.max(0, 1 - frames / maxFrames)
+
+      ctx.save()
+      ctx.globalAlpha = p.alpha
+      ctx.font = p.size + 'px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(emoji, p.x, p.y)
+      ctx.restore()
+    }
+  }, 33)
 }
 
 GameScene.prototype.doSubmit = function () {
@@ -1310,21 +1729,27 @@ GameScene.prototype.doSubmit = function () {
     var clues = this.inputValues.slice()
     if (clues[0] && clues[1] && clues[2]) {
       _submitToEngine(this.engine, 'submitClues', myTeamKey, clues, this.isHost, function () { self._pushStateToCloud() })
+      this._submitted = true
       this.showToast('线索已提交')
+      this.render()
     }
   } else if (phase === PHASE.DECRYPT && !isEncryptor) {
     // 非加密者猜己方密码
     var guess = this.inputValues.map(function (v) { return parseInt(v) })
     if (guess[0] && guess[1] && guess[2]) {
       _submitToEngine(this.engine, 'submitGuess', myTeamKey, guess, this.isHost, function () { self._pushStateToCloud() })
+      this._submitted = true
       this.showToast('猜测已提交')
+      this.render()
     }
   } else if (phase === PHASE.DECRYPT && isEncryptor && this.engine.round >= 2) {
     // 加密者拦截对方密码
     var intGuess = this.inputValues.map(function (v) { return parseInt(v) })
     if (intGuess[0] && intGuess[1] && intGuess[2]) {
       _submitToEngine(this.engine, 'submitIntercept', myTeamKey, intGuess, this.isHost, function () { self._pushStateToCloud() })
+      this._submitted = true
       this.showToast('拦截已提交')
+      this.render()
     }
   }
 }
@@ -1410,7 +1835,7 @@ GameScene.prototype._startGameCloudSync = function () {
       }
     }, 10000)
 
-    // 房主也轮询：检查非房主提交的操作
+    // 房主也轮询：检查非房主提交的操作（500ms更快响应）
     if (roomId) {
       this._gameCloudTimer = setInterval(function () {
         roomRegistry.findRoom(roomId)
@@ -1430,10 +1855,6 @@ GameScene.prototype._startGameCloudSync = function () {
                   self.engine.submitGuess(action.teamKey, action.guess)
                 } else if (action.type === 'submitIntercept') {
                   self.engine.submitIntercept(action.teamKey, action.guess)
-                } else if (action.type === 'rerollWord') {
-                  self.engine.rerollWord(action.teamKey, action.wordIndex)
-                } else if (action.type === 'confirmWords') {
-                  self.engine.confirmWords(action.teamKey)
                 }
                 self._pushStateToCloud()
                 self.render()
@@ -1441,10 +1862,10 @@ GameScene.prototype._startGameCloudSync = function () {
             }
           })
           .catch(function () {})
-      }, 1000)
+      }, 500)
     }
   } else if (roomId) {
-    // 非房主：每秒轮询云端状态
+    // 非房主：每500ms轮询云端状态（加快响应）
     this._lastSyncPhase = ''
     this._lastSyncRound = 0
 
@@ -1460,20 +1881,30 @@ GameScene.prototype._startGameCloudSync = function () {
           if (state.ts && state.ts > localTs) {
             self._lastSyncTs = state.ts
 
-            // 检测阶段或轮次变化 → 清空输入
+            // 检测阶段或轮次变化 → 清空输入和提交状态
             if (state.phase !== self._lastSyncPhase || state.round !== self._lastSyncRound) {
               self._lastSyncPhase = state.phase
               self._lastSyncRound = state.round
               self.inputValues = ['', '', '']
               self.activeInput = -1
+              self._submitted = false
             }
 
             self.engine.importState(state)
             self.render()
           }
+
+          // 检测鲜花/拖鞋反应
+          if (room.reaction && room.reaction.ts) {
+            var lastReactionTs = self._lastReactionTs || 0
+            if (room.reaction.ts > lastReactionTs && room.reaction.from !== self.myClientId) {
+              self._lastReactionTs = room.reaction.ts
+              self._playReactionEffect(room.reaction.type)
+            }
+          }
         })
         .catch(function () {})
-    }, 1000)
+    }, 500)
 
     // 非房主：本地倒计时器，每秒递减 timeLeft 并刷新UI
     // 避免只在云端同步时才更新倒计时显示
@@ -1514,6 +1945,8 @@ GameScene.prototype._bindKeyboard = function () {
 
   // 移动端系统键盘输入
   wx.onKeyboardInput(function (res) {
+    // 跳转中忽略旧键盘的残留输入
+    if (self._isJumpingInput) return
     var idx = self._keyboardForInput
     if (idx >= 0 && idx < 3) {
       self.inputValues[idx] = res.value || ''
@@ -1601,11 +2034,12 @@ GameScene.prototype._jumpToNextEmptyInput = function () {
     }
   }
   if (nextIdx >= 0) {
+    this._isJumpingInput = true
     this._keyboardForInput = nextIdx
     this.activeInput = nextIdx
-    // 先渲染再弹键盘
     this.render()
     setTimeout(function () {
+      self._isJumpingInput = false
       wx.showKeyboard({
         defaultValue: '',
         maxLength: 20,
@@ -1622,21 +2056,32 @@ GameScene.prototype._jumpToNextEmptyInput = function () {
   }
 }
 
-// ========== 销毁 ==========
+// ========== 清理 ==========
 
-GameScene.prototype.destroy = function () {
+/**
+ * 软清理：只清事件监听和定时器，不destroy引擎不清云端
+ */
+GameScene.prototype._cleanup = function () {
   if (this._onTouchEnd) wx.offTouchEnd(this._onTouchEnd)
   if (this.toastTimer) clearTimeout(this.toastTimer)
+  if (this._aiRenderTimer) clearTimeout(this._aiRenderTimer)
   if (this._gameCloudTimer) clearInterval(this._gameCloudTimer)
   if (this._localDisplayTimer) clearInterval(this._localDisplayTimer)
   if (this._hostTimeSyncTimer) clearInterval(this._hostTimeSyncTimer)
-  if (this.engine) this.engine.destroy()
   if (this._onGameBroadcast) gameServer.off('broadcast', this._onGameBroadcast)
   wx.offKeyboardInput()
   wx.offKeyboardConfirm()
   wx.offKeyboardComplete && wx.offKeyboardComplete()
   wx.offKeyDown && wx.offKeyDown()
   wx.hideKeyboard({ complete: function () {} })
+}
+
+/**
+ * 完全销毁：清一切 + destroy引擎
+ */
+GameScene.prototype.destroy = function () {
+  this._cleanup()
+  if (this.engine) this.engine.destroy()
 }
 
 module.exports = GameScene

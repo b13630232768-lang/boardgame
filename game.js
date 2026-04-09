@@ -17,12 +17,18 @@ if (wx.cloud) {
   console.warn('[BoardGame2] 当前环境不支持云开发')
 }
 
-// 创建 Canvas
+// 创建 Canvas（高清适配）
 var canvas = wx.createCanvas()
 var ctx = canvas.getContext('2d')
+var layout = require('./js/common/layout')
+var dpr = layout.pixelRatio || 1
 
-console.log('[BoardGame2] canvas 尺寸:', canvas.width, canvas.height)
-console.log('[BoardGame2] 屏幕尺寸:', wx.getSystemInfoSync().screenWidth, wx.getSystemInfoSync().screenHeight)
+// 设置 Canvas 物理像素尺寸，解决手机端模糊问题
+canvas.width = layout.screenWidth * dpr
+canvas.height = layout.screenHeight * dpr
+ctx.scale(dpr, dpr)
+
+console.log('[BoardGame2] canvas:', canvas.width, 'x', canvas.height, 'dpr:', dpr)
 
 // 初始化场景管理器
 var sceneManager = new SceneManager(ctx, canvas)
