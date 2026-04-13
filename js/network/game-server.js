@@ -7,8 +7,12 @@ function GameServer() {
   this.manager = null
   this.isLoggedIn = false
   this.clientId = null
+  this.nickName = ''
   this.roomInfo = null
   this.inRoom = false
+
+  // 尝试获取微信昵称
+  this._fetchNickName()
 
   this._listeners = {
     login: [],
@@ -21,6 +25,42 @@ function GameServer() {
     beKickedOut: [],
     error: []
   }
+}
+
+/**
+ * 获取微信昵称（多种方式尝试）
+ */
+GameServer.prototype._fetchNickName = function () {
+  var self = this
+
+  // 1. 先从本地缓存读
+  try {
+    var cached = wx.getStorageSync('wxNickName')
+    if (cached) {
+      self.nickName = cached
+      return
+    }
+  } catch (e) {}
+
+  // 2. 尝试 wx.getUserInfo（部分环境可用）
+  try {
+    wx.getUserInfo({
+      success: function (res) {
+        if (res.userInfo && res.userInfo.nickName) {
+          self.nickName = res.userInfo.nickName
+          try { wx.setStorageSync('wxNickName', self.nickName) } catch (e) {}
+          console.log('[GameServer] 获取昵称:', self.nickName)
+        }
+      },
+      fail: function () {
+        // 3. 获取失败，使用设备型号作为备用名
+        try {
+          var sysInfo = wx.getSystemInfoSync()
+          self.nickName = sysInfo.model || ''
+        } catch (e) {}
+      }
+    })
+  } catch (e) {}
 }
 
 GameServer.prototype.login = function () {

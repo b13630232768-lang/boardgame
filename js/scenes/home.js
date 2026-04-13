@@ -99,6 +99,14 @@ HomeScene.prototype._drawHeader = function (ctx, W) {
     fontSize: rpx(12), color: COLORS.textLight,
     textAlign: 'center', textBaseline: 'middle'
   })
+
+  // 当前ID
+  var gameServerRef = require('../network/game-server')
+  var name = gameServerRef.nickName || '未设置'
+  drawText(ctx, 'ID: ' + name, W / 2, y + rpx(40), {
+    fontSize: rpx(11), color: COLORS.accent,
+    textAlign: 'center', textBaseline: 'middle'
+  })
 }
 
 HomeScene.prototype._drawGameList = function (ctx, W) {
@@ -175,7 +183,7 @@ HomeScene.prototype._drawQuickActions = function (ctx, W, H) {
 
   var actions = [
     { label: '寻找房间', icon: '🔍', action: 'findRoomGeneral' },
-    { label: '新手教学', icon: '📖', action: 'tutorial' }
+    { label: '修改ID', icon: '✏️', action: 'editName' }
   ]
 
   var btnW = (W - rpx(40)) / 2
@@ -255,6 +263,8 @@ HomeScene.prototype._drawTabBar = function (ctx, W, H) {
 
 HomeScene.prototype.bindEvents = function () {
   var self = this
+  this._waitingNameEdit = false
+
   this._onTouchEnd = function (e) {
     if (!e.touches.length && e.changedTouches.length) {
       var touch = e.changedTouches[0]
@@ -262,6 +272,37 @@ HomeScene.prototype.bindEvents = function () {
     }
   }
   wx.onTouchEnd(this._onTouchEnd)
+
+  // 键盘确认回调（用于修改ID）
+  this._onKbConfirm = function (res) {
+    if (self._waitingNameEdit && res.value) {
+      var newName = res.value.trim()
+      if (newName) {
+        var gs = require('../network/game-server')
+        gs.nickName = newName
+        try { wx.setStorageSync('wxNickName', newName) } catch (e) {}
+        self.render()
+        // 简易 toast
+        var ctx = self.ctx
+        var W = screenWidth
+        var H = screenHeight
+        var tw = rpx(160)
+        var th = rpx(30)
+        drawRoundRect(ctx, (W - tw) / 2, H * 0.4, tw, th, rpx(8), { fill: 'rgba(0,0,0,0.8)' })
+        drawText(ctx, 'ID已修改为: ' + newName, W / 2, H * 0.4 + th / 2, {
+          fontSize: rpx(11), color: '#ffffff', textAlign: 'center', textBaseline: 'middle'
+        })
+        setTimeout(function () { self.render() }, 1500)
+      }
+    }
+    self._waitingNameEdit = false
+  }
+  wx.onKeyboardConfirm(this._onKbConfirm)
+
+  this._onKbComplete = function () {
+    self._waitingNameEdit = false
+  }
+  wx.onKeyboardComplete && wx.onKeyboardComplete(this._onKbComplete)
 }
 
 HomeScene.prototype.handleTouch = function (x, y) {
@@ -355,6 +396,18 @@ HomeScene.prototype._onAction = function (area) {
         this.sceneManager.pushScene(FindRoomScene, {})
       }
       break
+    case 'editName':
+      var gameServerRef = require('../network/game-server')
+      var currentName = gameServerRef.nickName || ''
+      wx.showKeyboard({
+        defaultValue: currentName,
+        maxLength: 12,
+        multiple: false,
+        confirmHold: false,
+        confirmType: 'done'
+      })
+      self._waitingNameEdit = true
+      break
     case 'tutorial':
       console.log('=> 新手教学')
       break
@@ -365,6 +418,8 @@ HomeScene.prototype.destroy = function () {
   if (this._onTouchEnd) {
     wx.offTouchEnd(this._onTouchEnd)
   }
+  wx.offKeyboardConfirm()
+  wx.offKeyboardComplete && wx.offKeyboardComplete()
 }
 
 module.exports = HomeScene

@@ -50,6 +50,7 @@ function DecryptoEngine(params) {
   this.settings = params.settings || {}
   this.maxRounds = parseInt((this.settings.endRound && this.settings.endRound.value) || '8')
   this.roundTime = parseInt((this.settings.roundTime && this.settings.roundTime.value) || '180')
+  this.missLimit = parseInt((this.settings.missLimit && this.settings.missLimit.value) || '2')
 
   // 分队：自动平衡，保证两边人数差不大于1
   var half = Math.ceil(this.players.length / 2)
@@ -104,11 +105,28 @@ DecryptoEngine.prototype.nextRound = function () {
   var encryptorIndexA = (this.round - 1) % this.teamA.players.length
   var encryptorIndexB = (this.round - 1) % this.teamB.players.length
 
+  // 选择拦截者：2人队=加密者兼拦截，3+人队=单独一人负责拦截
+  var interceptorIndexA = encryptorIndexA
+  var interceptorIndexB = encryptorIndexB
+  if (this.teamA.players.length >= 3) {
+    interceptorIndexA = (this.round) % this.teamA.players.length
+    if (interceptorIndexA === encryptorIndexA) {
+      interceptorIndexA = (interceptorIndexA + 1) % this.teamA.players.length
+    }
+  }
+  if (this.teamB.players.length >= 3) {
+    interceptorIndexB = (this.round) % this.teamB.players.length
+    if (interceptorIndexB === encryptorIndexB) {
+      interceptorIndexB = (interceptorIndexB + 1) % this.teamB.players.length
+    }
+  }
+
   this.currentRound = {
     round: this.round,
     teamA: {
       code: codeA,
       encryptorIndex: encryptorIndexA,
+      interceptorIndex: interceptorIndexA,
       clues: [null, null, null],
       teamGuess: [null, null, null],
       interceptGuess: [null, null, null],
@@ -119,6 +137,7 @@ DecryptoEngine.prototype.nextRound = function () {
     teamB: {
       code: codeB,
       encryptorIndex: encryptorIndexB,
+      interceptorIndex: interceptorIndexB,
       clues: [null, null, null],
       teamGuess: [null, null, null],
       interceptGuess: [null, null, null],
@@ -204,8 +223,15 @@ DecryptoEngine.prototype.aiAct = function () {
   var rd = this.currentRound
   if (!rd) return
 
+  var actPhase = this.phase
+  var actRound = this.round
+
   // 短延迟模拟思考
   setTimeout(function () {
+    // 阶段或轮次已变化，放弃本次AI行动
+    if (self.phase !== actPhase || self.round !== actRound) return
+    if (self.phase === PHASE.GAME_OVER) return
+
     if (self.phase === PHASE.ENCRYPT) {
       self._aiEncrypt(rd, self.teamA, 'teamA')
       self._aiEncrypt(rd, self.teamB, 'teamB')
@@ -234,12 +260,25 @@ DecryptoEngine.prototype._aiEncrypt = function (rd, team, teamKey) {
 
 DecryptoEngine.prototype._aiDecrypt = function (rd, team, teamKey) {
   var rdTeam = rd[teamKey]
-  // 非加密者猜测 — 检查是否有人类「非加密者」
+  // 非加密者且非拦截者猜测 — 检查是否有人类「猜测者」
+  var intIdx = rdTeam.interceptorIndex !== undefined ? rdTeam.interceptorIndex : rdTeam.encryptorIndex
   var hasHumanGuesser = false
   for (var i = 0; i < team.players.length; i++) {
-    if (i !== rdTeam.encryptorIndex && !team.players[i].isAI) {
+    // 跳过加密者和拦截者，只看猜测者
+    if (i === rdTeam.encryptorIndex || i === intIdx) continue
+    if (!team.players[i].isAI) {
       hasHumanGuesser = true
       break
+    }
+  }
+  // 2人队特殊情况：加密者=拦截者，另一人是猜测者
+  if (team.players.length <= 2) {
+    hasHumanGuesser = false
+    for (var j = 0; j < team.players.length; j++) {
+      if (j !== rdTeam.encryptorIndex && !team.players[j].isAI) {
+        hasHumanGuesser = true
+        break
+      }
     }
   }
   if (!hasHumanGuesser && !rdTeam.teamGuessReady) {
@@ -254,10 +293,11 @@ DecryptoEngine.prototype._aiIntercept = function (rd, team, opponent, teamKey) {
   var rdTeam = rd[teamKey]
   var opponentKey = teamKey === 'teamA' ? 'teamB' : 'teamA'
   var rdOpponent = rd[opponentKey]
-  // 拦截由加密者负责 — 只检查加密者是否是AI
-  var encryptor = team.players[rdTeam.encryptorIndex]
-  var encryptorIsAI = encryptor && encryptor.isAI
-  if (encryptorIsAI && !rdTeam.interceptReady) {
+  // 拦截由拦截者负责 — 只检查拦截者是否是AI
+  var intIdx = rdTeam.interceptorIndex !== undefined ? rdTeam.interceptorIndex : rdTeam.encryptorIndex
+  var interceptor = team.players[intIdx]
+  var interceptorIsAI = interceptor && interceptor.isAI
+  if (interceptorIsAI && !rdTeam.interceptReady) {
     rdTeam.interceptGuess = ai.aiIntercept(opponent.words, rdOpponent.clues, opponent.history)
     rdTeam.interceptReady = true
     this._emit('aiAction', { team: teamKey, action: 'intercept' })
@@ -287,6 +327,29 @@ DecryptoEngine.prototype.checkPhaseComplete = function () {
     if (guessReady && interceptReady) {
       this.stopTimer()
       this.resolveRound()
+    } else {
+      // 还有未完成的，立即尝试让AI补位（无延迟）
+      this._aiActImmediate()
+    }
+  }
+}
+
+/**
+ * 立即执行AI行动（无延迟，用于补位）
+ */
+DecryptoEngine.prototype._aiActImmediate = function () {
+  var rd = this.currentRound
+  if (!rd || this.phase === PHASE.GAME_OVER) return
+
+  if (this.phase === PHASE.ENCRYPT) {
+    this._aiEncrypt(rd, this.teamA, 'teamA')
+    this._aiEncrypt(rd, this.teamB, 'teamB')
+  } else if (this.phase === PHASE.DECRYPT) {
+    this._aiDecrypt(rd, this.teamA, 'teamA')
+    this._aiDecrypt(rd, this.teamB, 'teamB')
+    if (this.round >= 2) {
+      this._aiIntercept(rd, this.teamA, this.teamB, 'teamA')
+      this._aiIntercept(rd, this.teamB, this.teamA, 'teamB')
     }
   }
 }
@@ -374,6 +437,7 @@ DecryptoEngine.prototype.resolveRound = function () {
     correct: teamACorrect,
     interceptGuess: rd.teamA.interceptGuess,
     interceptSuccess: interceptASuccess,
+    opponentCode: rd.teamB.code,
     encryptorName: encryptorA ? encryptorA.name : '?'
   })
   this.teamB.history.push({
@@ -384,6 +448,7 @@ DecryptoEngine.prototype.resolveRound = function () {
     correct: teamBCorrect,
     interceptGuess: rd.teamB.interceptGuess,
     interceptSuccess: interceptBSuccess,
+    opponentCode: rd.teamA.code,
     encryptorName: encryptorB ? encryptorB.name : '?'
   })
 
@@ -402,51 +467,61 @@ DecryptoEngine.prototype.resolveRound = function () {
   // 检查胜负
   if (this.checkWin()) return
 
-  // 3秒后下一轮
+  // 快速进入下一轮（不停留在结算画面）
   var self = this
   setTimeout(function () {
     self.nextRound()
-  }, 3000)
+  }, 500)
 }
 
 DecryptoEngine.prototype.arraysEqual = function (a, b) {
   if (!a || !b || a.length !== b.length) return false
   for (var i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
+    if (parseInt(a[i]) !== parseInt(b[i])) return false
   }
   return true
 }
 
 /**
  * 检查胜负条件
+ * 优先级：拦截2次 > 失误2次 > 最后一轮比拦截 > 比失误 > 平局
  */
 DecryptoEngine.prototype.checkWin = function () {
   var aIntercept = this.teamA.score.intercept
   var bIntercept = this.teamB.score.intercept
   var aMiss = this.teamA.score.miss
   var bMiss = this.teamB.score.miss
+  var ml = this.missLimit || 2
 
   // 拦截2次胜利
   if (aIntercept >= 2 && bIntercept >= 2) {
-    // 双方同时达成 → 平局由失误少者胜
-    this.winner = aMiss < bMiss ? 'teamA' : (bMiss < aMiss ? 'teamB' : 'draw')
+    if (aMiss < bMiss) this.winner = 'teamA'
+    else if (bMiss < aMiss) this.winner = 'teamB'
+    else this.winner = 'draw'
   } else if (aIntercept >= 2) {
     this.winner = 'teamA'
   } else if (bIntercept >= 2) {
     this.winner = 'teamB'
   }
-  // 失误2次失败
-  else if (aMiss >= 2 && bMiss >= 2) {
-    this.winner = 'draw'
-  } else if (aMiss >= 2) {
+  // 失误达上限失败
+  else if (aMiss >= ml && bMiss >= ml) {
+    if (aIntercept > bIntercept) this.winner = 'teamA'
+    else if (bIntercept > aIntercept) this.winner = 'teamB'
+    else this.winner = 'draw'
+  } else if (aMiss >= ml) {
     this.winner = 'teamB'
-  } else if (bMiss >= 2) {
+  } else if (bMiss >= ml) {
     this.winner = 'teamA'
   }
   // 最后一轮结束
   else if (this.round >= this.maxRounds) {
+    // 比拦截次数
     if (aIntercept > bIntercept) this.winner = 'teamA'
     else if (bIntercept > aIntercept) this.winner = 'teamB'
+    // 拦截相同 → 比失误少者胜
+    else if (aMiss < bMiss) this.winner = 'teamA'
+    else if (bMiss < aMiss) this.winner = 'teamB'
+    // 完全相同 → 平局
     else this.winner = 'draw'
   }
 
@@ -493,6 +568,17 @@ DecryptoEngine.prototype.isEncryptor = function (clientId) {
   return team.players[idx] && team.players[idx].clientId === clientId
 }
 
+DecryptoEngine.prototype.isInterceptor = function (clientId) {
+  var rd = this.currentRound
+  if (!rd) return false
+  var teamKey = this.getTeamForPlayer(clientId)
+  if (!teamKey) return false
+  var team = teamKey === 'teamA' ? this.teamA : this.teamB
+  var idx = rd[teamKey].interceptorIndex
+  if (idx === undefined) idx = rd[teamKey].encryptorIndex  // fallback for old data
+  return team.players[idx] && team.players[idx].clientId === clientId
+}
+
 DecryptoEngine.prototype.getMyTeam = function (clientId) {
   var key = this.getTeamForPlayer(clientId)
   return key === 'teamA' ? this.teamA : (key === 'teamB' ? this.teamB : null)
@@ -531,12 +617,55 @@ DecryptoEngine.prototype.destroy = function () {
 /**
  * 导出完整游戏状态（用于云端同步）
  */
+/**
+ * 规范化数组中的数字类型（云端JSON序列化后可能变成字符串）
+ */
+function _normalizeIntArray(arr) {
+  if (!arr || !Array.isArray(arr)) return arr
+  return arr.map(function (v) { return (v === null || v === undefined) ? v : parseInt(v) })
+}
+
+/**
+ * 规范化 currentRound 中所有数字字段
+ */
+function _normalizeRound(rd) {
+  if (!rd) return rd
+  var keys = ['teamA', 'teamB']
+  for (var k = 0; k < keys.length; k++) {
+    var t = rd[keys[k]]
+    if (!t) continue
+    t.code = _normalizeIntArray(t.code)
+    t.teamGuess = _normalizeIntArray(t.teamGuess)
+    t.interceptGuess = _normalizeIntArray(t.interceptGuess)
+    t.encryptorIndex = parseInt(t.encryptorIndex) || 0
+    if (t.interceptorIndex !== undefined) t.interceptorIndex = parseInt(t.interceptorIndex) || 0
+  }
+  return rd
+}
+
+/**
+ * 规范化 history 记录中所有数字字段
+ */
+function _normalizeHistory(history) {
+  if (!history || !Array.isArray(history)) return history
+  for (var i = 0; i < history.length; i++) {
+    var rec = history[i]
+    rec.code = _normalizeIntArray(rec.code)
+    rec.teamGuess = _normalizeIntArray(rec.teamGuess)
+    rec.interceptGuess = _normalizeIntArray(rec.interceptGuess)
+    if (rec.opponentCode) rec.opponentCode = _normalizeIntArray(rec.opponentCode)
+    rec.round = parseInt(rec.round) || 0
+  }
+  return history
+}
+
 DecryptoEngine.prototype.exportState = function () {
   return {
     round: this.round,
     phase: this.phase,
     timeLeft: this.timeLeft,
     maxRounds: this.maxRounds,
+    missLimit: this.missLimit,
     winner: this.winner,
     teamA: {
       words: this.teamA.words,
@@ -561,27 +690,37 @@ DecryptoEngine.prototype.exportState = function () {
 
 /**
  * 从状态快照恢复（非房主用）
+ * 包含类型规范化，确保云端JSON反序列化后数字类型一致
  */
 DecryptoEngine.prototype.importState = function (state) {
   if (!state) return
-  this.round = state.round
+  this.round = parseInt(state.round) || 0
   this.phase = state.phase
-  this.timeLeft = state.timeLeft
-  this.maxRounds = state.maxRounds
+  this.timeLeft = parseInt(state.timeLeft) || 0
+  this.maxRounds = parseInt(state.maxRounds) || 8
+  this.missLimit = parseInt(state.missLimit) || this.missLimit || 2
   this.winner = state.winner
 
   if (state.teamA) {
     this.teamA.words = state.teamA.words
-    this.teamA.score = state.teamA.score
-    this.teamA.history = state.teamA.history
+    this.teamA.score = {
+      intercept: parseInt(state.teamA.score.intercept) || 0,
+      miss: parseInt(state.teamA.score.miss) || 0
+    }
+    this.teamA.history = _normalizeHistory(state.teamA.history)
+    if (state.teamA.players) this.teamA.players = state.teamA.players
   }
   if (state.teamB) {
     this.teamB.words = state.teamB.words
-    this.teamB.score = state.teamB.score
-    this.teamB.history = state.teamB.history
+    this.teamB.score = {
+      intercept: parseInt(state.teamB.score.intercept) || 0,
+      miss: parseInt(state.teamB.score.miss) || 0
+    }
+    this.teamB.history = _normalizeHistory(state.teamB.history)
+    if (state.teamB.players) this.teamB.players = state.teamB.players
   }
   if (state.currentRound) {
-    this.currentRound = state.currentRound
+    this.currentRound = _normalizeRound(state.currentRound)
   }
 }
 

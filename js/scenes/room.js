@@ -69,7 +69,8 @@ function RoomScene(ctx, canvas, sceneManager, params) {
       teamMode: { label: '组队模式', value: '固定组队', options: ['固定组队', '随机组队'] },
       maxPlayers: { label: '最大人数', value: '4', options: ['4', '6', '8'] },
       roundTime: { label: '回合时间', value: '180s', options: ['60s', '120s', '180s', '300s'] },
-      endRound: { label: '结束轮次', value: '8', options: ['4', '6', '8', '10'] }
+      endRound: { label: '结束轮次', value: '8', options: ['4', '6', '8', '10'] },
+      missLimit: { label: '失误上限', value: '2', options: ['2', '3', '4', '5', '6', '8'] }
     }
   }
 
@@ -78,9 +79,10 @@ function RoomScene(ctx, canvas, sceneManager, params) {
 
   // 房主默认占第一个座位；加入者先空着等同步
   if (this.isHost) {
+    var hostName = gameServer.nickName || '玩家'
     this.players = [{
       clientId: gameServer.clientId || 'host_' + Date.now(),
-      name: '玩家',
+      name: hostName,
       isHost: true,
       isAI: false,
       avatar: null
@@ -92,9 +94,10 @@ function RoomScene(ctx, canvas, sceneManager, params) {
     var existingPlayers = params.joinRoomData.players ? params.joinRoomData.players.slice() : []
     var maxP = parseInt(this.settings.maxPlayers.value)
     if (existingPlayers.length < maxP) {
+      var guestName = gameServer.nickName || ('玩家' + (existingPlayers.length + 1))
       existingPlayers.push({
         clientId: this.myClientId,
-        name: '玩家' + (existingPlayers.length + 1),
+        name: guestName,
         isHost: false,
         isAI: false,
         avatar: null
@@ -282,9 +285,10 @@ RoomScene.prototype._syncPlayers = function (roomData) {
 
   // 如果联机没返回成员但房主在线，保留房主
   if (realPlayers.length === 0 && this.isHost) {
+    var hostNameSync = gameServer.nickName || '玩家'
     realPlayers = [{
       clientId: gameServer.clientId || 'host_' + Date.now(),
-      name: '玩家',
+      name: hostNameSync,
       isHost: true,
       isAI: false,
       avatar: null
@@ -769,8 +773,7 @@ RoomScene.prototype.bindEvents = function () {
       self._wpScrollY = (self._wpScrollY || 0) + dy
       // 限制范围
       if (self._wpScrollY > 0) self._wpScrollY = 0
-      var wordPool = require('../game/word-pool')
-      var maxScroll = -(wordPool.CATEGORIES.length * rpx(60) - rpx(250))
+      var maxScroll = self._wpMaxScroll || 0
       if (self._wpScrollY < maxScroll) self._wpScrollY = maxScroll
       self.render()
     }
@@ -1200,79 +1203,83 @@ RoomScene.prototype.drawWordPoolEditor = function (ctx, W, H) {
     textAlign: 'center', textBaseline: 'middle'
   })
 
-  // 类别列表区域
+  // 类别网格区域（每行3个）
   var listY = py + rpx(48)
   var listH = panelH - rpx(96)
-  var rowH = rpx(56)
-  var rowGap = rpx(4)
+  var cols = 3
+  var cellGap = rpx(6)
+  var cellW = (panelW - rpx(16) - cellGap * (cols - 1)) / cols
+  var cellH = rpx(36)
+  var rowGap = rpx(6)
 
   // 裁剪列表区域
   ctx.save()
   ctx.beginPath()
-  ctx.rect(px + rpx(8), listY, panelW - rpx(16), listH)
+  ctx.rect(px + rpx(6), listY, panelW - rpx(12), listH)
   ctx.clip()
 
   var scrollY = this._wpScrollY || 0
 
   for (var i = 0; i < categories.length; i++) {
     var cat = categories[i]
-    var ry = listY + scrollY + i * (rowH + rowGap)
+    var col = i % cols
+    var row = Math.floor(i / cols)
+    var cx = px + rpx(8) + col * (cellW + cellGap)
+    var cy = listY + scrollY + row * (cellH + rowGap)
 
-    // 跳过不可见的行
-    if (ry + rowH < listY || ry > listY + listH) continue
+    // 跳过不可见
+    if (cy + cellH < listY || cy > listY + listH) continue
 
     var isChecked = selected.indexOf(cat.id) >= 0
 
-    // 行背景
-    drawRoundRect(ctx, px + rpx(10), ry, panelW - rpx(20), rowH, rpx(8), {
-      fill: isChecked ? '#eef8ee' : '#f8f8f8',
-      stroke: isChecked ? '#5a9a5a' : '#e0e0e0',
+    // 单元格背景
+    drawRoundRect(ctx, cx, cy, cellW, cellH, rpx(6), {
+      fill: isChecked ? '#e0f5e0' : '#f5f5f5',
+      stroke: isChecked ? '#4a9a4a' : '#ddd',
       lineWidth: rpx(isChecked ? 1.5 : 1)
     })
 
-    // 勾选框
-    var cbX = px + rpx(18)
-    var cbY = ry + rpx(10)
-    var cbSize = rpx(18)
-
-    drawRoundRect(ctx, cbX, cbY, cbSize, cbSize, rpx(3), {
+    // 勾选标记（左侧小圆）
+    var cbR = rpx(8)
+    var cbX = cx + rpx(12)
+    var cbY = cy + cellH / 2
+    drawCircle(ctx, cbX, cbY, cbR, {
       fill: isChecked ? '#3a7a5a' : '#ffffff',
       stroke: isChecked ? '#2a6a4a' : '#cccccc',
-      lineWidth: rpx(1.5)
+      lineWidth: rpx(1)
     })
     if (isChecked) {
-      drawText(ctx, '\u2713', cbX + cbSize / 2, cbY + cbSize / 2, {
-        fontSize: rpx(13), color: '#ffffff', fontWeight: 'bold',
+      drawText(ctx, '\u2713', cbX, cbY, {
+        fontSize: rpx(10), color: '#ffffff', fontWeight: 'bold',
         textAlign: 'center', textBaseline: 'middle'
       })
     }
 
-    // 类别名
-    drawText(ctx, cat.name, cbX + cbSize + rpx(8), ry + rpx(12), {
-      fontSize: rpx(14), color: '#1a1a2e', fontWeight: 'bold'
+    // 类别名 + 词数
+    var nameX = cbX + cbR + rpx(6)
+    drawText(ctx, cat.name, nameX, cy + rpx(11), {
+      fontSize: rpx(11), color: '#1a1a2e', fontWeight: 'bold',
+      maxWidth: cellW - rpx(30)
     })
-
-    // 词数
-    drawText(ctx, cat.words.length + '词', px + panelW - rpx(20), ry + rpx(12), {
-      fontSize: rpx(11), color: '#888888', textAlign: 'right'
-    })
-
-    // 词语预览（前几个）
-    var preview = cat.words.slice(0, 6).join('、')
-    if (cat.words.length > 6) preview += '...'
-    drawText(ctx, preview, cbX + cbSize + rpx(8), ry + rpx(32), {
-      fontSize: rpx(9), color: '#999999',
-      maxWidth: panelW - rpx(60)
+    drawText(ctx, cat.words.length + '词', nameX, cy + rpx(25), {
+      fontSize: rpx(8), color: '#999999',
+      maxWidth: cellW - rpx(30)
     })
 
     // 点击区域
     this.touchAreas.push({
-      x: px + rpx(10), y: ry, width: panelW - rpx(20), height: rowH,
+      x: cx, y: cy, width: cellW, height: cellH,
       action: 'toggleCategory', categoryId: cat.id
     })
   }
 
   ctx.restore()
+
+  // 更新滚动范围
+  var totalRows = Math.ceil(categories.length / cols)
+  var contentH = totalRows * (cellH + rowGap)
+  this._wpMaxScroll = -(contentH - listH + rpx(10))
+  if (this._wpMaxScroll > 0) this._wpMaxScroll = 0
 
   // 底部按钮
   var btnY = py + panelH - rpx(42)
